@@ -1,6 +1,7 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Full version: server hop строго на серверы с playing == 3 (суммарно со мной)
+-- Full version: server hop строго на 3 игрока (playing == 2 до входа),
+-- без fallback на тот же сервер, с visitedServers и постоянной проверкой
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -19,6 +20,8 @@ local USER_ID = LocalPlayer.UserId
 
 local SCRIPT_URL = "https://raw.githubusercontent.com/getikgd-tech/mm2/refs/heads/main/mm2"
 local PlaceId = game.PlaceId
+
+math.randomseed(tick())
 
 -- =====================================================================
 -- СОСТОЯНИЯ (логика фарма не менялась)
@@ -48,6 +51,8 @@ local OldPosLocalPlayer = nil
 local OldPosTargetPlayer = nil
 local OldCFrameLocalPlayer = nil
 local lastHopTime = 0
+local visitedServers = {}
+local hopInProgress = false
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -142,7 +147,7 @@ local function register_client()
 end
 
 -- =====================================================================
--- SERVER HOP: строго playing == 3 (суммарно со мной)
+-- SERVER HOP: строго 3 игрока суммарно (ищем playing == 2 до входа)
 -- =====================================================================
 local function shuffle(t)
     for i = #t, 2, -1 do
@@ -166,12 +171,18 @@ local function queueSelf()
     end
 end
 
+local FindAndJoin -- forward
+
 local function FindAndJoin()
-    task.wait(math.random(0, 30) / 10)
+    if hopInProgress then return end
+    hopInProgress = true
+
+    task.wait(math.random(5, 25) / 10)
 
     local Servers, Cursor = {}, ""
     local maxPages = 10
     local pagesToScan = math.random(1, maxPages)
+    local seenPlaying = {}
 
     for page = 1, pagesToScan do
         local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
@@ -190,8 +201,8 @@ local function FindAndJoin()
         end
 
         for _, Srv in ipairs(Data.data or {}) do
-            -- строго 3 игрока суммарно (включая меня после захода)
-            if Srv.playing == 3 and Srv.id ~= game.JobId then
+            seenPlaying[Srv.playing] = (seenPlaying[Srv.playing] or 0) + 1
+            if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
                 Servers[#Servers + 1] = Srv.id
             end
         end
@@ -201,26 +212,36 @@ local function FindAndJoin()
         task.wait(0.2)
     end
 
-    warn("[HOP] Найдено серверов (playing == 3): " .. #Servers .. " (страниц: " .. pagesToScan .. ")")
+    warn("[HOP] Распределение playing: " .. HttpService:JSONEncode(seenPlaying))
+    warn("[HOP] Найдено серверов (playing == 2, не посещённые): " .. #Servers .. " (страниц: " .. pagesToScan .. ")")
 
     if #Servers > 0 then
         shuffle(Servers)
-        local chosen = Servers[math.random(1, #Servers)]
+        local chosen = Servers[1]
+        visitedServers[chosen] = true
         warn("[HOP] Телепорт на сервер: " .. tostring(chosen))
+        queueSelf()
+        task.wait(math.random(1, 5) / 10)
         TeleportService:TeleportToPlaceInstance(PlaceId, chosen, LocalPlayer)
     else
-        warn("[HOP] Серверов с 3 игроками нет — случайный телепорт")
-        TeleportService:Teleport(PlaceId, LocalPlayer)
+        warn("[HOP] Подходящих серверов нет — повтор через 10 сек (без fallback на тот же сервер)")
+        hopInProgress = false
+        task.delay(10, function()
+            FindAndJoin()
+        end)
+        return
     end
+
+    hopInProgress = false
 end
 
 local function hopToGoodServer()
     local ok, err = pcall(function()
-        queueSelf()
         FindAndJoin()
     end)
     if not ok then
         warn("[HOP] hopToGoodServer error: " .. tostring(err))
+        hopInProgress = false
         return false
     end
     lastHopTime = tick()
@@ -232,6 +253,7 @@ pcall(function()
         if msg and msg ~= "" then
             warn("[HOP] Teleport error: " .. tostring(msg))
             task.wait(0.5)
+            hopInProgress = false
             FindAndJoin()
         end
     end)
@@ -249,9 +271,9 @@ task.spawn(function()
         for _, p in pairs(Players:GetPlayers()) do
             if p ~= LocalPlayer then others += 1 end
         end
-        local total = others + 1 -- включая меня
+        local total = others + 1
 
-        if total ~= 3 and (tick() - lastHopTime > 30) then
+        if total ~= 3 and (tick() - lastHopTime > 30) and not hopInProgress then
             warn("[HOP] Проверка: всего игроков " .. total .. " (нужно ровно 3) — хопаемся")
             hopToGoodServer()
         end
