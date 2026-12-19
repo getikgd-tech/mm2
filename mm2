@@ -1,6 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Full fixed version: multipage server hop (Asc, 50 pages, fallback)
+-- Full version: рабочая логика server hop из проверенного скрипта
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -11,28 +11,14 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MarketplaceService = game:GetService("MarketplaceService")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
 
 local LocalPlayer = Players.LocalPlayer
 local BASE_URL = "http://127.0.0.1:5000"
 local USER_ID = LocalPlayer.UserId
 
 local SCRIPT_URL = "https://raw.githubusercontent.com/getikgd-tech/mm2/refs/heads/main/mm2"
-
--- =====================================================================
--- QUEUE_ON_TELEPORT (Xeno-safe)
--- =====================================================================
-local Queue = queue_on_teleport or (syn and syn.queue_on_teleport)
-
-if not Queue then
-    warn("[HOP] queue_on_teleport недоступен — после телепорта скрипт не перезапустится")
-end
-
--- Защита от повторного хопа после queue_on_teleport
-if _G.__MM2_HOPPED then
-    warn("[HOP] Скрипт уже был перезапущен после телепорта — пропускаем стартовый хоп")
-else
-    _G.__MM2_HOPPED = false
-end
+local PlaceId = game.PlaceId
 
 -- =====================================================================
 -- СОСТОЯНИЯ (логика фарма не менялась)
@@ -63,7 +49,7 @@ local OldPosTargetPlayer = nil
 local OldCFrameLocalPlayer = nil
 
 -- анти-AFK
-game:GetService("Players").LocalPlayer.Idled:Connect(function()
+LocalPlayer.Idled:Connect(function()
     VirtualUser:CaptureController()
     VirtualUser:ClickButton2(Vector2.new())
 end)
@@ -130,203 +116,98 @@ end
 register_client()
 
 -- =====================================================================
--- SERVER HOP (multipage, 100 pages, Asc, fallback ranges)
+-- SERVER HOP (рабочая логика из проверенного скрипта)
 -- =====================================================================
-local MIN_PLAYING = 3
-local MAX_PLAYING = 6
-local MAX_PAGES = 25
-
-local function validate_script_url()
-    local ok, res = pcall(function()
-        return game:HttpGet(SCRIPT_URL)
-    end)
-    if not ok or not res or #res < 50 then
-        warn("[HOP] SCRIPT_URL недоступен или пуст: " .. tostring(SCRIPT_URL))
-        return false
-    end
-    if res:sub(1, 1) == "<" then
-        warn("[HOP] SCRIPT_URL вернул HTML вместо Lua (проверь репозиторий/ветку)")
-        return false
-    end
-    return true
-end
-
 local function queueSelf()
-    if not Queue then
-        warn("[HOP] queue_on_teleport недоступен — перезапуск после телепорта невозможен")
-        return false
-    end
-    local payload = string.format([[
-        repeat task.wait() until game:IsLoaded()
-        task.wait(1)
-        local ok, err = pcall(function()
-            loadstring(game:HttpGet(%q))()
-        end)
-        if not ok then warn("[HOP] reload failed: " .. tostring(err)) end
-    ]], SCRIPT_URL)
-
-    local ok1, err1 = pcall(function() Queue(payload) end)
-    if not ok1 then
-        warn("[HOP] Queue(payload) failed: " .. tostring(err1))
-        return false
-    end
-
-    -- Ключевой фикс для Xeno: повторно ставим в очередь перед телепортом
-    pcall(function()
-        LocalPlayer.OnTeleport:Connect(function()
-            pcall(function() Queue(payload) end)
-        end)
+    local ok = pcall(function()
+        queue_on_teleport(string.format(
+            'loadstring(game:HttpGet(%q))()',
+            SCRIPT_URL
+        ))
     end)
-
-    return true
+    if ok then
+        print("[Requeue] перезапуск настроен")
+    else
+        warn("[HOP] queue_on_teleport failed")
+    end
 end
 
-local function getPlayerCount()
-    local n = 0
-    for _, p in pairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer then n += 1 end
-    end
-    return n
-end
+local function FindAndJoin()
+    local Servers, Cursor = {}, ""
 
-local function shuffle(t)
-    for i = #t, 2, -1 do
-        local j = math.random(1, i)
-        t[i], t[j] = t[j], t[i]
-    end
-    return t
-end
+    for _ = 1, 10 do
+        local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
+        if Cursor ~= "" then Url ..= "&cursor=" .. Cursor end
 
-local function fetchServersPage(cursor)
-    local url = "https://games.roblox.com/v1/games/" .. game.PlaceId
-        .. "/servers/Public?sortOrder=Asc&limit=100"
-    if cursor and cursor ~= "" then
-        url = url .. "&cursor=" .. cursor
-    end
-    local okReq, req = pcall(function() return game:HttpGet(url) end)
-    if not okReq or not req then
-        warn("[HOP] GetServers failed: " .. tostring(req))
-        return nil, nil
-    end
-    local okDec, data = pcall(function() return HttpService:JSONDecode(req) end)
-    if not okDec or not data then
-        warn("[HOP] JSONDecode servers failed")
-        return nil, nil
-    end
-    return data, data.nextPageCursor
-end
+        local ok, r = pcall(request, {Url = Url, Method = "GET"})
+        if not (ok and r and r.StatusCode == 200) then
+            warn("[HOP] API fail: " .. tostring(r and r.StatusCode))
+            break
+        end
 
-local function collectServers(minPlaying, maxPlaying, maxPages)
-    local servers = {}
-    local cursor = ""
-    local page = 0
-    local scanned = 0
+        local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
+        if not okDec or not Data then
+            warn("[HOP] JSONDecode failed")
+            break
+        end
 
-    while page < maxPages do
-        page += 1
-        local data, nextCursor = fetchServersPage(cursor)
-        if not data then break end
-
-        if data.data then
-            for _, s in ipairs(data.data) do
-                scanned += 1
-                if type(s) == "table" and s.id and s.playing and s.maxPlayers then
-                    if s.playing >= minPlaying and s.playing <= maxPlaying
-                        and s.id ~= game.JobId then
-                        table.insert(servers, s.id)
-                    end
-                end
+        for _, Srv in ipairs(Data.data or {}) do
+            if Srv.playing < 4 and Srv.id ~= game.JobId then
+                Servers[#Servers + 1] = Srv.id
             end
         end
 
-        -- Asc = сначала самые маленькие; набрали 10+ — не листаем дальше
-        if #servers >= 10 then
-            break
-        end
-
-        if not nextCursor or nextCursor == "" or nextCursor == "null" then
-            break
-        end
-        cursor = nextCursor
-        task.wait(0.15)
+        Cursor = Data.nextPageCursor or ""
+        if Cursor == "" then break end
+        task.wait(0.2)
     end
 
-    warn(string.format("[HOP] страниц: %d, просканировано: %d, подходящих (%d-%d): %d",
-        page, scanned, minPlaying, maxPlaying, #servers))
-    return servers
+    warn("[HOP] Найдено серверов: " .. #Servers)
+
+    if #Servers > 0 then
+        local idx = math.min(1000, #Servers)
+        warn("[HOP] Телепорт на сервер: " .. tostring(Servers[idx]))
+        TeleportService:TeleportToPlaceInstance(PlaceId, Servers[idx], LocalPlayer)
+    else
+        warn("[HOP] Список пуст — случайный телепорт")
+        TeleportService:Teleport(PlaceId, LocalPlayer)
+    end
 end
 
--- Обработчик ошибок телепорта
+local function hopToGoodServer()
+    local ok, err = pcall(function()
+        queueSelf()
+        FindAndJoin()
+    end)
+    if not ok then
+        warn("[HOP] hopToGoodServer error: " .. tostring(err))
+        return false
+    end
+    return true
+end
+
+-- Обработка ошибок телепорта (как в рабочем скрипте)
 pcall(function()
-    TeleportService.TeleportInitFailed:Connect(function(_, _, err)
-        warn("[HOP] TeleportInitFailed: " .. tostring(err))
+    GuiService.ErrorMessageChanged:Connect(function(msg)
+        if msg and msg ~= "" then
+            warn("[HOP] Teleport error: " .. tostring(msg))
+            task.wait(0.5)
+            FindAndJoin()
+        end
     end)
 end)
 
-local function hopToGoodServer()
-    local ok, result = pcall(function()
-        local ranges = {
-            { MIN_PLAYING, MAX_PLAYING }, -- 3-5
-            { 2, 6 },                     -- 2-6
-            { 1, 8 },                     -- 1-8 (малолюдные/последние)
-        }
-
-        local servers = {}
-        for _, r in ipairs(ranges) do
-            servers = collectServers(r[1], r[2], MAX_PAGES)
-            if #servers > 0 then break end
-        end
-
-        if #servers == 0 then
-            warn("[HOP] Нет подходящих серверов даже после 100 страниц")
-            return false
-        end
-
-        shuffle(servers)
-        local chosen = servers[1]
-        warn("[HOP] Выбран сервер: " .. tostring(chosen))
-
-        if not queueSelf() then
-            warn("[HOP] queueSelf не удался — телепорт отменён")
-            return false
-        end
-
-        local tpOk, tpErr = pcall(function()
-            TeleportService:TeleportToPlaceInstance(game.PlaceId, chosen, LocalPlayer)
-        end)
-        if not tpOk then
-            warn("[HOP] TeleportToPlaceInstance failed: " .. tostring(tpErr))
-            return false
-        end
-
-        _G.__MM2_HOPPED = true
-        return true
-    end)
-
-    if not ok then
-        warn("[HOP] hopToGoodServer error: " .. tostring(result))
-        return false
-    end
-    return result == true
-end
-
--- проверка при старте: если других игроков <2 или >4 — хопаемся
+-- Стартовая проверка: если других игроков <2 или >4 — хопаемся
 task.spawn(function()
-    if _G.__MM2_HOPPED then
-        _G.__MM2_HOPPED = false
-        return
-    end
     repeat task.wait() until game:IsLoaded()
     task.wait(5)
-    local count = getPlayerCount()
+    local count = 0
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then count += 1 end
+    end
     if count < 2 or count > 4 then
         warn("[HOP] Стартовая проверка: игроков " .. count .. " — хопаемся")
-        if not hopToGoodServer() then
-            warn("[HOP] Стартовый хоп не удался, повтор через 15 сек")
-            task.delay(15, function()
-                hopToGoodServer()
-            end)
-        end
+        hopToGoodServer()
     end
 end)
 
