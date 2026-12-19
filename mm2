@@ -1,7 +1,8 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Full version: server hop строго на 3 игрока (playing == 2 до входа),
--- без fallback на тот же сервер, с visitedServers и постоянной проверкой
+-- Server hop: логика из проверенного скрипта (request + StatusCode,
+-- limit=100&sortOrder=Asc, 10 страниц, TeleportToPlaceInstance)
+-- Цель: ровно 3 игрока суммарно (ищем playing == 2 до входа)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -24,7 +25,7 @@ local PlaceId = game.PlaceId
 math.randomseed(tick())
 
 -- =====================================================================
--- СОСТОЯНИЯ (логика фарма не менялась)
+-- СОСТОЯНИЯ
 -- =====================================================================
 local haveelite = nil
 local cont = false
@@ -61,7 +62,7 @@ LocalPlayer.Idled:Connect(function()
 end)
 
 -- =====================================================================
--- HTTP helpers (Xeno request, fallback HttpService)
+-- HTTP helpers
 -- =====================================================================
 local function http_post(path, body)
     local url = BASE_URL .. path
@@ -105,10 +106,7 @@ local function current_states()
     }
 end
 
--- =====================================================================
--- ПРИМЕНЕНИЕ СОСТОЯНИЙ С СЕРВЕРА
--- =====================================================================
-local handle_command -- forward declaration
+local handle_command -- forward
 
 local function apply_states_from_server(states)
     if type(states) ~= "table" then return end
@@ -147,7 +145,7 @@ local function register_client()
 end
 
 -- =====================================================================
--- SERVER HOP: строго 3 игрока суммарно (ищем playing == 2 до входа)
+-- SERVER HOP (логика из проверенного скрипта)
 -- =====================================================================
 local function shuffle(t)
     for i = #t, 2, -1 do
@@ -180,17 +178,20 @@ local function FindAndJoin()
     task.wait(math.random(5, 25) / 10)
 
     local Servers, Cursor = {}, ""
-    local maxPages = 10
-    local pagesToScan = math.random(1, maxPages)
-    local seenPlaying = {}
 
-    for page = 1, pagesToScan do
+    -- Как в проверенном скрипте: 10 страниц, limit=100, sortOrder=Asc
+    for _ = 1, 10 do
         local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
         if Cursor ~= "" then Url ..= "&cursor=" .. Cursor end
 
         local ok, r = pcall(request, {Url = Url, Method = "GET"})
         if not (ok and r and r.StatusCode == 200) then
-            warn("[HOP] API fail: " .. tostring(r and r.StatusCode))
+            local code = r and r.StatusCode or "nil"
+            warn("[HOP] API fail: " .. tostring(code))
+            if code == 429 then
+                warn("[HOP] Rate limited, ждём 15 сек...")
+                task.wait(15)
+            end
             break
         end
 
@@ -201,7 +202,7 @@ local function FindAndJoin()
         end
 
         for _, Srv in ipairs(Data.data or {}) do
-            seenPlaying[Srv.playing] = (seenPlaying[Srv.playing] or 0) + 1
+            -- Цель: после входа суммарно 3 игрока => до входа playing == 2
             if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
                 Servers[#Servers + 1] = Srv.id
             end
@@ -212,8 +213,7 @@ local function FindAndJoin()
         task.wait(0.2)
     end
 
-    warn("[HOP] Распределение playing: " .. HttpService:JSONEncode(seenPlaying))
-    warn("[HOP] Найдено серверов (playing == 2, не посещённые): " .. #Servers .. " (страниц: " .. pagesToScan .. ")")
+    warn("[HOP] Найдено серверов (playing == 2, не посещённые): " .. #Servers)
 
     if #Servers > 0 then
         shuffle(Servers)
@@ -224,7 +224,7 @@ local function FindAndJoin()
         task.wait(math.random(1, 5) / 10)
         TeleportService:TeleportToPlaceInstance(PlaceId, chosen, LocalPlayer)
     else
-        warn("[HOP] Подходящих серверов нет — повтор через 10 сек (без fallback на тот же сервер)")
+        warn("[HOP] Подходящих серверов нет — повтор через 10 сек (без fallback)")
         hopInProgress = false
         task.delay(10, function()
             FindAndJoin()
