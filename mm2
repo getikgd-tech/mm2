@@ -1,8 +1,7 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Server hop: логика из проверенного скрипта (request + StatusCode,
--- limit=100&sortOrder=Asc, 10 страниц, TeleportToPlaceInstance)
--- Цель: ровно 3 игрока суммарно (ищем playing == 2 до входа)
+-- Server hop: партии по 10 страниц, пока не найдёт playing == 2
+-- Флинг: uch + Heartbeat + FPos (как в рабочем скрипте)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -51,6 +50,18 @@ local TRootPart = nil
 local OldPosLocalPlayer = nil
 local OldPosTargetPlayer = nil
 local OldCFrameLocalPlayer = nil
+
+-- глобальные таблицы для флинга
+local hackers = {}
+local bots = {}
+local stats = {
+    StartScriptTime = tick(),
+    antiflingstart = false,
+    fling = false,
+    ingame = nil,
+}
+
+-- server hop state
 local lastHopTime = 0
 local visitedServers = {}
 local hopInProgress = false
@@ -145,7 +156,7 @@ local function register_client()
 end
 
 -- =====================================================================
--- SERVER HOP (логика из проверенного скрипта)
+-- SERVER HOP (партии по 10 страниц)
 -- =====================================================================
 local function shuffle(t)
     for i = #t, 2, -1 do
@@ -177,43 +188,69 @@ local function FindAndJoin()
 
     task.wait(math.random(5, 25) / 10)
 
-    local Servers, Cursor = {}, ""
+    local Servers = {}
+    local Cursor = ""
+    local BATCH_SIZE = 10
+    local MAX_TOTAL_PAGES = 50
+    local totalPages = 0
 
-    -- Как в проверенном скрипте: 10 страниц, limit=100, sortOrder=Asc
-    for _ = 1, 10 do
-        local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
-        if Cursor ~= "" then Url ..= "&cursor=" .. Cursor end
+    while totalPages < MAX_TOTAL_PAGES do
+        local batchServers = {}
+        local batchPages = 0
 
-        local ok, r = pcall(request, {Url = Url, Method = "GET"})
-        if not (ok and r and r.StatusCode == 200) then
-            local code = r and r.StatusCode or "nil"
-            warn("[HOP] API fail: " .. tostring(code))
-            if code == 429 then
-                warn("[HOP] Rate limited, ждём 15 сек...")
-                task.wait(15)
+        for _ = 1, BATCH_SIZE do
+            if totalPages >= MAX_TOTAL_PAGES then break end
+            totalPages += 1
+            batchPages += 1
+
+            local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
+            if Cursor ~= "" then Url ..= "&cursor=" .. Cursor end
+
+            local ok, r = pcall(request, {Url = Url, Method = "GET"})
+            if not (ok and r and r.StatusCode == 200) then
+                local code = r and r.StatusCode or "nil"
+                warn("[HOP] API fail: " .. tostring(code) .. " (стр. " .. totalPages .. ")")
+                if code == 429 then
+                    warn("[HOP] Rate limited, ждём 20 сек...")
+                    task.wait(20)
+                end
+                break
+            end
+
+            local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
+            if not okDec or not Data then
+                warn("[HOP] JSONDecode failed (стр. " .. totalPages .. ")")
+                break
+            end
+
+            for _, Srv in ipairs(Data.data or {}) do
+                if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
+                    batchServers[#batchServers + 1] = Srv.id
+                end
+            end
+
+            Cursor = Data.nextPageCursor or ""
+            if Cursor == "" then
+                warn("[HOP] Курсор кончился на странице " .. totalPages)
+                break
+            end
+            task.wait(0.2)
+        end
+
+        warn("[HOP] Партия " .. math.ceil(totalPages / BATCH_SIZE) ..
+             ": страниц " .. batchPages .. ", найдено серверов: " .. #batchServers)
+
+        if #batchServers > 0 then
+            for _, id in ipairs(batchServers) do
+                Servers[#Servers + 1] = id
             end
             break
         end
 
-        local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
-        if not okDec or not Data then
-            warn("[HOP] JSONDecode failed")
-            break
-        end
-
-        for _, Srv in ipairs(Data.data or {}) do
-            -- Цель: после входа суммарно 3 игрока => до входа playing == 2
-            if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
-                Servers[#Servers + 1] = Srv.id
-            end
-        end
-
-        Cursor = Data.nextPageCursor or ""
         if Cursor == "" then break end
-        task.wait(0.2)
     end
 
-    warn("[HOP] Найдено серверов (playing == 2, не посещённые): " .. #Servers)
+    warn("[HOP] Итого найдено серверов (playing == 2): " .. #Servers .. " (всего страниц: " .. totalPages .. ")")
 
     if #Servers > 0 then
         shuffle(Servers)
@@ -287,11 +324,12 @@ end)
 -- =====================================================================
 antifling = nil
 function antiflingstartrender()
-    if antifling then return end
+    if antifling then
+        antifling:Disconnect()
+        antifling = nil
+    end
     antifling = RunService.Stepped:Connect(function()
         if antiflingstart == false then
-            antifling:Disconnect()
-            antifling = nil
             return
         end
         for _, player in pairs(Players:GetPlayers()) do
@@ -355,122 +393,126 @@ end
 -- MURDERER
 -- =====================================================================
 local function GetMurderer()
-    local roles = ReplicatedStorage:FindFirstChild("GetPlayerData", true):InvokeServer()
-    for name, data in pairs(roles) do
-        if data.Role == "Murderer" and name ~= LocalPlayer.Name then
-            return Players:FindFirstChild(name)
+    local ok, result = pcall(function()
+        local roles = ReplicatedStorage:FindFirstChild("GetPlayerData", true):InvokeServer()
+        for name, data in pairs(roles) do
+            if data.Role == "Murderer" and name ~= LocalPlayer.Name then
+                return name
+            end
         end
+    end)
+    if ok and result then
+        return result
     end
     return nil
 end
 
 -- =====================================================================
--- FLING
+-- FLING (uch + Heartbeat + FPos)
 -- =====================================================================
-local Flingagain
-local FlingPlayer
-
-local function FPos(BasePart, Pos, Ang)
-    if not BasePart or not BasePart.Parent then return end
-    RootPart.CFrame = CFrame.new(BasePart.Position) * Pos * Ang
-    repeat task.wait() until LocalPlayer.Character
-    pcall(function()
-        Character:PivotTo(CFrame.new(BasePart.Position) * Pos * Ang)
-        RootPart.Velocity = Vector3.new(9e7, 9e7 * 10, 9e7)
-        RootPart.RotVelocity = Vector3.new(9e8, 9e8, 9e8)
-    end)
-end
-
-Flingagain = function(TargetPlayer1)
-    pcall(function()
-        if ingame == false or canfarm == false then
-            task.wait(1)
-            FlingPlayer(TargetPlayer1)
-        end
-    end)
-end
-
-function existsPartsInPlayer(PlayerName)
-    local success, exitsOrNo = pcall(function()
-        if Players[PlayerName] and Players[PlayerName].Character and Players[PlayerName].Character.HumanoidRootPart and Players[PlayerName].Character.Humanoid then
-            return true
-        end
-    end)
-    return exitsOrNo == true
-end
-
-function updateall(TargetPlayer)
-    if existsPartsInPlayer(LocalPlayer.Name) and existsPartsInPlayer(TargetPlayer.Name) then
-        Character = LocalPlayer.Character
-        RootPart = Character.HumanoidRootPart
-        TCharacter = TargetPlayer.Character
-        THumanoid = TCharacter:FindFirstChildOfClass("Humanoid")
-        TRootPart = THumanoid.RootPart
-        OldPosLocalPlayer = RootPart.Position
-        OldPosTargetPlayer = TRootPart.Position
-        OldCFrameLocalPlayer = RootPart.CFrame
+local u = 0
+local function uch(y)
+    if u == 0 then
+        u = 1
+        return y
     else
-        Flingagain(TargetPlayer)
+        u = 0
+        return -y
     end
 end
 
-function FPosStart(TargetPlayer)
-    pcall(function()
-        local Angle = 0
-        if TRootPart.Velocity.Magnitude < 50 then
-            Angle = Angle + 100
-            FPos(TRootPart, CFrame.new(0, 1.5, 0) + THumanoid.MoveDirection * TRootPart.Velocity.Magnitude / 1.25, CFrame.Angles(math.rad(Angle), 0, 0))
-            task.wait()
-            FPos(TRootPart, CFrame.new(0, -1.5, 0) + THumanoid.MoveDirection * TRootPart.Velocity.Magnitude / 1.25, CFrame.Angles(math.rad(Angle), 0, 0))
-            task.wait()
-        else
-            FPos(TRootPart, CFrame.new(0, 1.5, THumanoid.WalkSpeed), CFrame.Angles(math.rad(90), 0, 0))
-            task.wait()
-            FPos(TRootPart, CFrame.new(0, -1.5, -THumanoid.WalkSpeed), CFrame.Angles(0, 0, 0))
-            task.wait()
-        end
-    end)
-end
+function flingstart(MurderNick)
+    local ok, su = pcall(function()
+        if hackers[MurderNick] == nil and bots[MurderNick] == nil and stats.ingame ~= nil then
+            local TargetPlayer = Players:FindFirstChild(MurderNick)
+            if not TargetPlayer or not TargetPlayer.Character then return end
 
-FlingPlayer = function(TargetPlayer)
-    local mur2 = GetMurderer()
-    if mur2 ~= TargetPlayer and mur2 ~= nil then TargetPlayer = mur2 end
-    local suc, needot1 = pcall(function()
-        if TargetPlayer ~= nil then
-            updateall(TargetPlayer)
+            local Character = Players.LocalPlayer.Character
+            local RootPart = Character:WaitForChild("HumanoidRootPart")
+            local TCharacter = TargetPlayer.Character
+            local THumanoid = TCharacter:FindFirstChildOfClass("Humanoid")
+            if not THumanoid then return end
+            local TRootPart = THumanoid.RootPart
+            if not TRootPart then return end
+
+            local OldPosTargetPlayer = TRootPart.Position
+            local OldCFrameLocalPlayer = RootPart.CFrame
+
             local FPDH = Workspace.FallenPartsDestroyHeight
             Workspace.FallenPartsDestroyHeight = 0/0
+
             local BV = Instance.new("BodyVelocity")
             BV.Parent = RootPart
             BV.Velocity = Vector3.new(0, 0, 0)
             BV.MaxForce = Vector3.new(9e9, 9e9, 9e9)
-            while existsPartsInPlayer(LocalPlayer.Name) == true and existsPartsInPlayer(TargetPlayer.Name) == true and (OldPosTargetPlayer - TRootPart.Position).Magnitude < 500 do
-                FPosStart(TargetPlayer)
-                task.wait()
+
+            local isFlinging = true
+            local starttime = tick()
+            local connection
+
+            local function FPos(Pos, Ang)
+                RootPart.CFrame = CFrame.new(TRootPart.Position) * Pos * Ang
+                Character:PivotTo(CFrame.new(TRootPart.Position) * Pos * Ang)
+                RootPart.Velocity = Vector3.new(9e7, 9e7 * 10, 9e7)
+                RootPart.RotVelocity = Vector3.new(9e8, 9e8, 9e8)
             end
+
+            connection = RunService.Heartbeat:Connect(function()
+                if not isFlinging or not stats.ingame or not TargetPlayer.Character
+                   or not THumanoid or THumanoid.Health == 0
+                   or (OldPosTargetPlayer - TRootPart.Position).Magnitude > 500
+                   or tick() - starttime > 15 then
+                    isFlinging = false
+                    connection:Disconnect()
+                    return
+                end
+
+                local Angle = 0
+                if TRootPart.Velocity.Magnitude < 50 then
+                    Angle = Angle + 100
+                    FPos(CFrame.new(0, uch(1.5), 0) + THumanoid.MoveDirection * TRootPart.Velocity.Magnitude / 1.25,
+                         CFrame.Angles(math.rad(Angle), 0, 0))
+                elseif THumanoid:GetState() == Enum.HumanoidStateType.Jumping
+                   and Vector3.new(TRootPart.Velocity.X, 0, TRootPart.Velocity.Z).Magnitude < 5 then
+                    FPos(CFrame.new(0, THumanoid.HipHeight + uch(2.5), 0),
+                         CFrame.Angles(math.rad(90), 0, 0))
+                elseif THumanoid:GetState() == Enum.HumanoidStateType.Jumping then
+                    local horizVel = Vector3.new(TRootPart.Velocity.X, 0, TRootPart.Velocity.Z).Magnitude
+                    FPos(CFrame.new(0, THumanoid.HipHeight + uch(1.5), THumanoid.WalkSpeed)
+                         + THumanoid.MoveDirection * horizVel / 1.25,
+                         CFrame.Angles(math.rad(90), 0, 0))
+                else
+                    FPos(CFrame.new(0, uch(1.5), THumanoid.WalkSpeed),
+                         CFrame.Angles(math.rad(90), 0, 0))
+                end
+            end)
+
+            repeat task.wait() until isFlinging == false
+
+            if tick() - starttime >= 15 then
+                hackers[MurderNick] = true
+            end
+
             BV:Destroy()
-            if OldCFrameLocalPlayer and existsPartsInPlayer(LocalPlayer.Name) then
-                Character:SetPrimaryPartCFrame(OldCFrameLocalPlayer * CFrame.new(0, .5, 0))
-                Character.HumanoidRootPart.Anchored = true
+
+            if OldCFrameLocalPlayer and Character then
+                Character:SetPrimaryPartCFrame(OldCFrameLocalPlayer * CFrame.new(0, 0.5, 0))
+                RootPart.Anchored = true
                 RootPart.Velocity = Vector3.zero
                 RootPart.RotVelocity = Vector3.zero
                 task.wait(0.2)
-                Character.HumanoidRootPart.Anchored = false
-                task.wait()
+                RootPart.Anchored = false
             end
+
             Workspace.FallenPartsDestroyHeight = FPDH
-            return (OldPosTargetPlayer - TRootPart.Position).Magnitude
         end
     end)
-    if suc ~= true then Flingagain(TargetPlayer) else return needot1 end
 end
 
 function fllingmurder()
     local murderer = GetMurderer()
-    if murderer and murderer.Character then
-        local dist = FlingPlayer(murderer)
-        if dist and dist < 500 then Flingagain(murderer) end
-        task.wait(5)
+    if murderer then
+        flingstart(murderer)
     end
     local lastFlingTime = tick()
     return lastFlingTime
@@ -481,8 +523,8 @@ task.spawn(function()
         local lastFlingTime = 0
         while true do
             task.wait()
-            if ingame == true and canfarm == true and tick() - lastFlingTime > 10 then
-                while ingame == true do
+            if stats.ingame == true and canfarm == true and tick() - lastFlingTime > 10 then
+                while stats.ingame == true do
                     if canfarm == false then break end
                     task.wait()
                 end
@@ -574,12 +616,15 @@ local function InGame()
         local data = ReplicatedStorage.Remotes.Gameplay.GetCurrentPlayerData:InvokeServer()
         if next(data) == nil then
             ingame = nil
+            stats.ingame = nil
         else
             local myData = data[LocalPlayer.Name]
             if myData and myData.Dead ~= nil then
                 ingame = (myData.Dead == false)
+                stats.ingame = ingame
             else
                 ingame = nil
+                stats.ingame = nil
             end
         end
     end)
