@@ -1,7 +1,7 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Server hop: партии по 10 страниц, пока не найдёт playing == 2
--- Флинг: uch + Heartbeat + FPos (как в рабочем скрипте)
+-- Флинг запускается ПОСЛЕ смерти (stats.ingame == false)
+-- Server hop: партии по 10 страниц, цель playing == 2 (суммарно 3)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -490,7 +490,9 @@ function flingstart(MurderNick)
             repeat task.wait() until isFlinging == false
 
             if tick() - starttime >= 15 then
-                hackers[MurderNick] = true
+                task.delay(30, function()
+                    hackers[MurderNick] = nil
+                end)
             end
 
             BV:Destroy()
@@ -514,23 +516,18 @@ function fllingmurder()
     if murderer then
         flingstart(murderer)
     end
-    local lastFlingTime = tick()
-    return lastFlingTime
+    return tick()
 end
 
+-- Флинг запускается ПОСЛЕ того, как ты умер (stats.ingame == false)
 task.spawn(function()
     pcall(function()
         local lastFlingTime = 0
         while true do
-            task.wait()
-            if stats.ingame == true and canfarm == true and tick() - lastFlingTime > 10 then
-                while stats.ingame == true do
-                    if canfarm == false then break end
-                    task.wait()
-                end
-                if needflingmur == true then
-                    lastFlingTime = fllingmurder()
-                end
+            task.wait(0.5)
+            if needflingmur == true and stats.ingame == false and tick() - lastFlingTime > 10 then
+                warn("[FLING] Ты мёртв — запускаю флинг")
+                lastFlingTime = fllingmurder()
             end
         end
     end)
