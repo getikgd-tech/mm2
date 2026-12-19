@@ -1,6 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Full fixed version: multipage server hop (Asc, 100 pages, fallback)
+-- Full fixed version: multipage server hop (Asc, 50 pages, fallback)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -133,8 +133,8 @@ register_client()
 -- SERVER HOP (multipage, 100 pages, Asc, fallback ranges)
 -- =====================================================================
 local MIN_PLAYING = 3
-local MAX_PLAYING = 5
-local MAX_PAGES = 100
+local MAX_PLAYING = 6
+local MAX_PAGES = 25
 
 local function validate_script_url()
     local ok, res = pcall(function()
