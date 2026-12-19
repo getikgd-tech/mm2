@@ -16,7 +16,7 @@ local BASE_URL = "http://127.0.0.1:5000"
 local USER_ID = LocalPlayer.UserId
 
 -- Ссылка на этот же скрипт на GitHub (raw). Замени на свою!
-local SCRIPT_URL = "https://raw.githubusercontent.com/getikgd-tech/mm2/refs/heads/main/mm2"
+local SCRIPT_URL = ""
 
 local Queue = (syn and syn.queue_on_teleport) or queue_on_teleport or (fluxus and fluxus.queue_on_teleport)
 
