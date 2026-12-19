@@ -1,8 +1,7 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Флинг: логика SkidFling из PrismaFling (6 FPos + SetPrimaryPartCFrame)
--- Условие: флинг только после смерти (stats.ingame == false) и мёрдер жив
--- Server hop: партии по 10 страниц, цель playing == 2 (суммарно 3)
+-- Флинг: SkidFling из PrismaFling, антифлинг отключается на время флинга
+-- Условие: флинг только после смерти и если мёрдер жив
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -65,6 +64,7 @@ local cachedMurderer = nil
 local lastHopTime = 0
 local visitedServers = {}
 local hopInProgress = false
+local antiflingDisabledForFling = false -- флаг, что антифлинг отключён на время флинга
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -332,6 +332,9 @@ function antiflingstartrender()
         if antiflingstart == false then
             return
         end
+        if antiflingDisabledForFling then
+            return -- антифлинг отключён на время флинга
+        end
         for _, player in pairs(Players:GetPlayers()) do
             if player ~= LocalPlayer and player.Character then
                 for _, part in pairs(player.Character:GetDescendants()) do
@@ -407,7 +410,6 @@ local function GetMurderer()
     return nil
 end
 
--- Кэширование убийцы, пока жив + сброс, если убийца мёртв/вышел
 task.spawn(function()
     while true do
         task.wait(1)
@@ -417,7 +419,6 @@ task.spawn(function()
                 cachedMurderer = m
             end
         else
-            -- проверим, жив ли ещё закэшированный мёрдер
             if cachedMurderer then
                 local mp = Players:FindFirstChild(cachedMurderer)
                 if not mp or not mp.Character then
@@ -434,7 +435,7 @@ task.spawn(function()
 end)
 
 -- =====================================================================
--- FLING (SkidFling из PrismaFling)
+-- FLING (SkidFling из PrismaFling) + отключение антифлинга на время флинга
 -- =====================================================================
 _G.FPDH = workspace.FallenPartsDestroyHeight
 
@@ -442,7 +443,6 @@ function flingstart(MurderNick)
     local TargetPlayer = Players:FindFirstChild(MurderNick)
     if not TargetPlayer or not TargetPlayer.Character then return end
 
-    -- Проверка, что мёрдер ещё жив
     local targetHum = TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
     if not targetHum or targetHum.Health <= 0 then
         warn("[FLING] Мёрдер мёртв — флинг отменён")
@@ -463,6 +463,10 @@ function flingstart(MurderNick)
 
     if not (Character and Humanoid and RootPart) then return end
 
+    -- ОТКЛЮЧАЕМ АНТИФЛИНГ НА ВРЕМЯ ФЛИНГА
+    local prevAntiflingState = antiflingstart
+    antiflingDisabledForFling = true
+
     local OldPos = nil
     if RootPart.Velocity.Magnitude < 50 and Humanoid.FloorMaterial ~= Enum.Material.Air then
         OldPos = RootPart.CFrame
@@ -470,6 +474,7 @@ function flingstart(MurderNick)
 
     if THumanoid and THumanoid.Sit then
         warn("[FLING] " .. TargetPlayer.Name .. " is sitting")
+        antiflingDisabledForFling = false
         return
     end
 
@@ -481,7 +486,10 @@ function flingstart(MurderNick)
         workspace.CurrentCamera.CameraSubject = THumanoid
     end
 
-    if not TCharacter:FindFirstChildWhichIsA("BasePart") then return end
+    if not TCharacter:FindFirstChildWhichIsA("BasePart") then
+        antiflingDisabledForFling = false
+        return
+    end
 
     local SF_FPos = function(BasePart, Pos, Ang)
         RootPart.CFrame = CFrame.new(BasePart.Position) * Pos * Ang
@@ -496,7 +504,6 @@ function flingstart(MurderNick)
         local Angle = 0
         repeat
             if RootPart and THumanoid and TargetPlayer.Character then
-                -- проверка, что мёрдер жив
                 local h = TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
                 if not h or h.Health <= 0 then
                     warn("[FLING] Мёрдер умер во время флинга")
@@ -554,6 +561,9 @@ function flingstart(MurderNick)
         SF_SFBasePart(Handle)
     else
         warn("[FLING] " .. TargetPlayer.Name .. " has no valid parts")
+        bv:Destroy()
+        Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
+        antiflingDisabledForFling = false
         return
     end
 
@@ -576,6 +586,9 @@ function flingstart(MurderNick)
         until (RootPart.Position - OldPos.p).Magnitude < 25 or tick() - restoreTime > 1
         workspace.FallenPartsDestroyHeight = _G.FPDH
     end
+
+    -- ВОЗВРАЩАЕМ АНТИФЛИНГ
+    antiflingDisabledForFling = false
 end
 
 function fllingmurder()
@@ -596,13 +609,12 @@ function fllingmurder()
     return tick()
 end
 
--- Флинг запускается ТОЛЬКО после смерти (stats.ingame == false) и если мёрдер жив
+-- Флинг только после смерти и если мёрдер жив
 task.spawn(function()
     local lastFlingTime = 0
     while true do
         task.wait(0.5)
         if needflingmur == true and stats.ingame == false and tick() - lastFlingTime > 10 then
-            -- проверка, что мёрдер ещё жив
             local murderer = GetMurderer() or cachedMurderer
             local alive = false
             if murderer then
