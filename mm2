@@ -1,6 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Флинг запускается ПОСЛЕ смерти (stats.ingame == false)
+-- Флинг после смерти с исходным GetMurderer + кэш убийцы до смерти
 -- Server hop: партии по 10 страниц, цель playing == 2 (суммарно 3)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
@@ -60,6 +60,9 @@ local stats = {
     fling = false,
     ingame = nil,
 }
+
+-- кэш убийцы (чтобы не терять после смерти)
+local cachedMurderer = nil
 
 -- server hop state
 local lastHopTime = 0
@@ -390,7 +393,7 @@ local function noclipfarm()
 end
 
 -- =====================================================================
--- MURDERER
+-- MURDERER (ИЗНАЧАЛЬНАЯ ЛОГИКА)
 -- =====================================================================
 local function GetMurderer()
     local ok, result = pcall(function()
@@ -406,6 +409,21 @@ local function GetMurderer()
     end
     return nil
 end
+
+-- Кэширование убийцы, пока живы
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if stats.ingame == true then
+            local m = GetMurderer()
+            if m then
+                cachedMurderer = m
+            end
+        elseif stats.ingame == false then
+            -- если вышли в лобби/новый раунд — можно сбросить
+        end
+    end
+end)
 
 -- =====================================================================
 -- FLING (uch + Heartbeat + FPos)
@@ -423,7 +441,7 @@ end
 
 function flingstart(MurderNick)
     local ok, su = pcall(function()
-        if hackers[MurderNick] == nil and bots[MurderNick] == nil and stats.ingame ~= nil then
+        if hackers[MurderNick] == nil and bots[MurderNick] == nil then
             local TargetPlayer = Players:FindFirstChild(MurderNick)
             if not TargetPlayer or not TargetPlayer.Character then return end
 
@@ -458,7 +476,8 @@ function flingstart(MurderNick)
             end
 
             connection = RunService.Heartbeat:Connect(function()
-                if not isFlinging or not stats.ingame or not TargetPlayer.Character
+                -- Убрано "not stats.ingame", чтобы флинг работал и после смерти
+                if not isFlinging or not TargetPlayer.Character
                    or not THumanoid or THumanoid.Health == 0
                    or (OldPosTargetPlayer - TRootPart.Position).Magnitude > 500
                    or tick() - starttime > 15 then
@@ -512,9 +531,11 @@ function flingstart(MurderNick)
 end
 
 function fllingmurder()
-    local murderer = GetMurderer()
+    local murderer = GetMurderer() or cachedMurderer
     if murderer then
         flingstart(murderer)
+    else
+        warn("[FLING] Мёрдер не найден (GetMurderer nil, кэш пуст)")
     end
     return tick()
 end
