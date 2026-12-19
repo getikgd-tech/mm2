@@ -1,6 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Исправленная версия: server hop + queue_on_teleport
+-- Full fixed version: multipage server hop (Asc, 100 pages, fallback)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -24,7 +24,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/getikgd-tech/mm2/refs/head
 local Queue = queue_on_teleport or (syn and syn.queue_on_teleport)
 
 if not Queue then
-    warn("[HOP] queue_on_teleport недоступен в этом экзекуторе — после телепорта скрипт не перезапустится")
+    warn("[HOP] queue_on_teleport недоступен — после телепорта скрипт не перезапустится")
 end
 
 -- Защита от повторного хопа после queue_on_teleport
@@ -35,7 +35,7 @@ else
 end
 
 -- =====================================================================
--- СОСТОЯНИЯ
+-- СОСТОЯНИЯ (логика фарма не менялась)
 -- =====================================================================
 local haveelite = nil
 local cont = false
@@ -130,8 +130,12 @@ end
 register_client()
 
 -- =====================================================================
--- SERVER HOP + queue_on_teleport (Xeno-safe)
+-- SERVER HOP (multipage, 100 pages, Asc, fallback ranges)
 -- =====================================================================
+local MIN_PLAYING = 3
+local MAX_PLAYING = 5
+local MAX_PAGES = 100
+
 local function validate_script_url()
     local ok, res = pcall(function()
         return game:HttpGet(SCRIPT_URL)
@@ -193,9 +197,64 @@ local function shuffle(t)
     return t
 end
 
--- Диапазон: 2–4 ДРУГИХ игроков (playing включает тебя => 3–5)
-local MIN_PLAYING = 3
-local MAX_PLAYING = 5
+local function fetchServersPage(cursor)
+    local url = "https://games.roblox.com/v1/games/" .. game.PlaceId
+        .. "/servers/Public?sortOrder=Asc&limit=100"
+    if cursor and cursor ~= "" then
+        url = url .. "&cursor=" .. cursor
+    end
+    local okReq, req = pcall(function() return game:HttpGet(url) end)
+    if not okReq or not req then
+        warn("[HOP] GetServers failed: " .. tostring(req))
+        return nil, nil
+    end
+    local okDec, data = pcall(function() return HttpService:JSONDecode(req) end)
+    if not okDec or not data then
+        warn("[HOP] JSONDecode servers failed")
+        return nil, nil
+    end
+    return data, data.nextPageCursor
+end
+
+local function collectServers(minPlaying, maxPlaying, maxPages)
+    local servers = {}
+    local cursor = ""
+    local page = 0
+    local scanned = 0
+
+    while page < maxPages do
+        page += 1
+        local data, nextCursor = fetchServersPage(cursor)
+        if not data then break end
+
+        if data.data then
+            for _, s in ipairs(data.data) do
+                scanned += 1
+                if type(s) == "table" and s.id and s.playing and s.maxPlayers then
+                    if s.playing >= minPlaying and s.playing <= maxPlaying
+                        and s.id ~= game.JobId then
+                        table.insert(servers, s.id)
+                    end
+                end
+            end
+        end
+
+        -- Asc = сначала самые маленькие; набрали 10+ — не листаем дальше
+        if #servers >= 10 then
+            break
+        end
+
+        if not nextCursor or nextCursor == "" or nextCursor == "null" then
+            break
+        end
+        cursor = nextCursor
+        task.wait(0.15)
+    end
+
+    warn(string.format("[HOP] страниц: %d, просканировано: %d, подходящих (%d-%d): %d",
+        page, scanned, minPlaying, maxPlaying, #servers))
+    return servers
+end
 
 -- Обработчик ошибок телепорта
 pcall(function()
@@ -206,47 +265,26 @@ end)
 
 local function hopToGoodServer()
     local ok, result = pcall(function()
+        local ranges = {
+            { MIN_PLAYING, MAX_PLAYING }, -- 3-5
+            { 2, 6 },                     -- 2-6
+            { 1, 8 },                     -- 1-8 (малолюдные/последние)
+        }
+
         local servers = {}
-        local cursor = ""
-        local attempts = 0
-        while attempts < 5 and #servers == 0 do
-            attempts += 1
-            local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
-            if cursor ~= "" then url = url .. "&cursor=" .. cursor end
-            local okReq, req = pcall(function() return game:HttpGet(url) end)
-            if not okReq or not req then
-                warn("[HOP] GetServers failed: " .. tostring(req))
-                break
-            end
-            local okDec, data = pcall(function() return HttpService:JSONDecode(req) end)
-            if not okDec or not data then
-                warn("[HOP] JSONDecode servers failed")
-                break
-            end
-            if data and data.data then
-                for _, s in ipairs(data.data) do
-                    if type(s) == "table" and s.id and s.playing and s.maxPlayers then
-                        if s.playing >= MIN_PLAYING and s.playing <= MAX_PLAYING and s.id ~= game.JobId then
-                            table.insert(servers, s.id)
-                        end
-                    end
-                end
-            end
-            if data and data.nextPageCursor and data.nextPageCursor ~= "null" then
-                cursor = data.nextPageCursor
-            else
-                cursor = ""
-            end
-            task.wait(0.2)
+        for _, r in ipairs(ranges) do
+            servers = collectServers(r[1], r[2], MAX_PAGES)
+            if #servers > 0 then break end
         end
 
         if #servers == 0 then
-            warn("[HOP] Нет подходящих серверов (playing " .. MIN_PLAYING .. "-" .. MAX_PLAYING .. ")")
+            warn("[HOP] Нет подходящих серверов даже после 100 страниц")
             return false
         end
 
         shuffle(servers)
         local chosen = servers[1]
+        warn("[HOP] Выбран сервер: " .. tostring(chosen))
 
         if not queueSelf() then
             warn("[HOP] queueSelf не удался — телепорт отменён")
@@ -275,7 +313,6 @@ end
 -- проверка при старте: если других игроков <2 или >4 — хопаемся
 task.spawn(function()
     if _G.__MM2_HOPPED then
-        -- Мы только что пришли сюда через queue_on_teleport — не хопаемся снова
         _G.__MM2_HOPPED = false
         return
     end
