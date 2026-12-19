@@ -1,6 +1,7 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
 -- Full version: random server hop + server states sync
+-- Постоянная проверка: суммарно со мной 2-3 игрока (других 1-2)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -47,6 +48,7 @@ local TRootPart = nil
 local OldPosLocalPlayer = nil
 local OldPosTargetPlayer = nil
 local OldCFrameLocalPlayer = nil
+local lastHopTime = 0 -- защита от спама хопами
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -166,7 +168,7 @@ local function queueSelf()
 end
 
 local function FindAndJoin()
-    task.wait(math.random(0, 30) / 10) -- разносим запросы ботов по времени
+    task.wait(math.random(0, 30) / 10)
 
     local Servers, Cursor = {}, ""
     local maxPages = 10
@@ -189,7 +191,8 @@ local function FindAndJoin()
         end
 
         for _, Srv in ipairs(Data.data or {}) do
-            if Srv.playing < 4 and Srv.id ~= game.JobId then
+            -- total playing со мной: 2-3 => playing >= 2 and playing <= 3
+            if Srv.playing >= 2 and Srv.playing <= 3 and Srv.id ~= game.JobId then
                 Servers[#Servers + 1] = Srv.id
             end
         end
@@ -199,7 +202,7 @@ local function FindAndJoin()
         task.wait(0.2)
     end
 
-    warn("[HOP] Найдено серверов: " .. #Servers .. " (страниц: " .. pagesToScan .. ")")
+    warn("[HOP] Найдено серверов (2-3 игрока): " .. #Servers .. " (страниц: " .. pagesToScan .. ")")
 
     if #Servers > 0 then
         shuffle(Servers)
@@ -221,6 +224,7 @@ local function hopToGoodServer()
         warn("[HOP] hopToGoodServer error: " .. tostring(err))
         return false
     end
+    lastHopTime = tick()
     return true
 end
 
@@ -234,17 +238,27 @@ pcall(function()
     end)
 end)
 
--- Стартовая проверка: если других игроков <2 или >4 — хопаемся
+-- =====================================================================
+-- ПОСТОЯННАЯ ПРОВЕРКА: суммарно со мной 2-3 игрока (других 1-2)
+-- =====================================================================
 task.spawn(function()
     repeat task.wait() until game:IsLoaded()
     task.wait(5)
-    local count = 0
-    for _, p in pairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer then count += 1 end
-    end
-    if count < 2 or count > 4 then
-        warn("[HOP] Стартовая проверка: игроков " .. count .. " — хопаемся")
-        hopToGoodServer()
+
+    while true do
+        local others = 0
+        for _, p in pairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then others += 1 end
+        end
+        local total = others + 1 -- включая меня
+
+        -- Нужно суммарно 2-3 игрока (то есть других 1-2)
+        if (total < 2 or total > 3) and (tick() - lastHopTime > 30) then
+            warn("[HOP] Проверка: всего игроков " .. total .. " (нужно 2-3) — хопаемся")
+            hopToGoodServer()
+        end
+
+        task.wait(15)
     end
 end)
 
