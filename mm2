@@ -1,6 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Full version: server sync (states from /poll) + рабочий server hop
+-- Full version: random server hop + server states sync
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -123,16 +123,6 @@ local function apply_states_from_server(states)
     end
 end
 
-local function sync_states()
-    local res = http_post("/sync", {
-        userid = USER_ID,
-        states = current_states(),
-    })
-    if res and res.states then
-        apply_states_from_server(res.states)
-    end
-end
-
 local function register_client()
     local res = http_post("/register", {
         userid = USER_ID,
@@ -151,8 +141,16 @@ local function register_client()
 end
 
 -- =====================================================================
--- SERVER HOP (рабочая логика из проверенного скрипта)
+-- SERVER HOP (рандомный выбор подходящего сервера)
 -- =====================================================================
+local function shuffle(t)
+    for i = #t, 2, -1 do
+        local j = math.random(1, i)
+        t[i], t[j] = t[j], t[i]
+    end
+    return t
+end
+
 local function queueSelf()
     local ok = pcall(function()
         queue_on_teleport(string.format(
@@ -168,9 +166,13 @@ local function queueSelf()
 end
 
 local function FindAndJoin()
-    local Servers, Cursor = {}, ""
+    task.wait(math.random(0, 30) / 10) -- разносим запросы ботов по времени
 
-    for _ = 1, 10 do
+    local Servers, Cursor = {}, ""
+    local maxPages = 10
+    local pagesToScan = math.random(1, maxPages)
+
+    for page = 1, pagesToScan do
         local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
         if Cursor ~= "" then Url ..= "&cursor=" .. Cursor end
 
@@ -197,12 +199,13 @@ local function FindAndJoin()
         task.wait(0.2)
     end
 
-    warn("[HOP] Найдено серверов: " .. #Servers)
+    warn("[HOP] Найдено серверов: " .. #Servers .. " (страниц: " .. pagesToScan .. ")")
 
     if #Servers > 0 then
-        local idx = math.min(1000, #Servers)
-        warn("[HOP] Телепорт на сервер: " .. tostring(Servers[idx]))
-        TeleportService:TeleportToPlaceInstance(PlaceId, Servers[idx], LocalPlayer)
+        shuffle(Servers)
+        local chosen = Servers[math.random(1, #Servers)]
+        warn("[HOP] Телепорт на сервер: " .. tostring(chosen))
+        TeleportService:TeleportToPlaceInstance(PlaceId, chosen, LocalPlayer)
     else
         warn("[HOP] Список пуст — случайный телепорт")
         TeleportService:Teleport(PlaceId, LocalPlayer)
@@ -221,7 +224,6 @@ local function hopToGoodServer()
     return true
 end
 
--- Обработка ошибок телепорта (как в рабочем скрипте)
 pcall(function()
     GuiService.ErrorMessageChanged:Connect(function(msg)
         if msg and msg ~= "" then
@@ -738,13 +740,10 @@ handle_command = function(cmd)
 end
 
 -- =====================================================================
--- REGISTER (после объявления handle_command)
+-- REGISTER + POLL LOOP
 -- =====================================================================
 register_client()
 
--- =====================================================================
--- POLL LOOP
--- =====================================================================
 task.spawn(function()
     while true do
         task.wait(1)
