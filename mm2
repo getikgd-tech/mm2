@@ -1,6 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Full version: рабочая логика server hop из проверенного скрипта
+-- Full version: server sync (states from /poll) + рабочий server hop
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -99,21 +99,56 @@ local function current_states()
     }
 end
 
+-- =====================================================================
+-- ПРИМЕНЕНИЕ СОСТОЯНИЙ С СЕРВЕРА
+-- =====================================================================
+local handle_command -- forward declaration
+
+local function apply_states_from_server(states)
+    if type(states) ~= "table" then return end
+    if states.farm ~= nil and states.farm ~= vkl then
+        handle_command(states.farm and "farm_on" or "farm_off")
+    end
+    if states.fling ~= nil and states.fling ~= needflingmur then
+        handle_command(states.fling and "fling_on" or "fling_off")
+    end
+    if states.kill ~= nil and states.kill ~= needkill then
+        handle_command(states.kill and "kill_on" or "kill_off")
+    end
+    if states.antifling ~= nil and states.antifling ~= antiflingstart then
+        handle_command(states.antifling and "antifling_on" or "antifling_off")
+    end
+    if states.avoidhacks ~= nil and states.avoidhacks ~= hackhereon then
+        handle_command(states.avoidhacks and "avoidhacks_on" or "avoidhacks_off")
+    end
+end
+
 local function sync_states()
-    http_post("/sync", {
+    local res = http_post("/sync", {
         userid = USER_ID,
         states = current_states(),
     })
+    if res and res.states then
+        apply_states_from_server(res.states)
+    end
 end
 
 local function register_client()
-    http_post("/register", {
+    local res = http_post("/register", {
         userid = USER_ID,
         states = current_states(),
     })
+    if res then
+        if res.commands then
+            for _, cmd in ipairs(res.commands) do
+                if handle_command then handle_command(cmd) end
+            end
+        end
+        if res.states then
+            apply_states_from_server(res.states)
+        end
+    end
 end
-
-register_client()
 
 -- =====================================================================
 -- SERVER HOP (рабочая логика из проверенного скрипта)
@@ -668,7 +703,7 @@ end)
 -- =====================================================================
 -- COMMANDS
 -- =====================================================================
-local function handle_command(cmd)
+handle_command = function(cmd)
     if cmd == "farm_on" then
         if not vkl then vkl = true; task.spawn(OSNOV) end
     elseif cmd == "farm_off" then
@@ -703,6 +738,11 @@ local function handle_command(cmd)
 end
 
 -- =====================================================================
+-- REGISTER (после объявления handle_command)
+-- =====================================================================
+register_client()
+
+-- =====================================================================
 -- POLL LOOP
 -- =====================================================================
 task.spawn(function()
@@ -712,11 +752,15 @@ task.spawn(function()
             userid = USER_ID,
             states = current_states(),
         })
-        if res and res.commands then
-            for _, cmd in ipairs(res.commands) do
-                handle_command(cmd)
+        if res then
+            if res.commands then
+                for _, cmd in ipairs(res.commands) do
+                    handle_command(cmd)
+                end
+            end
+            if res.states then
+                apply_states_from_server(res.states)
             end
         end
-        sync_states()
     end
 end)
