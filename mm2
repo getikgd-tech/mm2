@@ -1,7 +1,7 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Флинг: SkidFling из PrismaFling, антифлинг отключается на время флинга
--- Условие: флинг только после смерти и если мёрдер жив
+-- Флинг: пока мёрдер жив, позиция < 1000 от старта, и GetMurderer() ~= nil
+-- Антифлинг отключается на время флинга
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -64,7 +64,7 @@ local cachedMurderer = nil
 local lastHopTime = 0
 local visitedServers = {}
 local hopInProgress = false
-local antiflingDisabledForFling = false -- флаг, что антифлинг отключён на время флинга
+local antiflingDisabledForFling = false
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -333,7 +333,7 @@ function antiflingstartrender()
             return
         end
         if antiflingDisabledForFling then
-            return -- антифлинг отключён на время флинга
+            return
         end
         for _, player in pairs(Players:GetPlayers()) do
             if player ~= LocalPlayer and player.Character then
@@ -435,7 +435,7 @@ task.spawn(function()
 end)
 
 -- =====================================================================
--- FLING (SkidFling из PrismaFling) + отключение антифлинга на время флинга
+-- FLING (SkidFling) — пока мёрдер жив, < 1000 от старта, GetMurderer() ~= nil
 -- =====================================================================
 _G.FPDH = workspace.FallenPartsDestroyHeight
 
@@ -463,8 +463,6 @@ function flingstart(MurderNick)
 
     if not (Character and Humanoid and RootPart) then return end
 
-    -- ОТКЛЮЧАЕМ АНТИФЛИНГ НА ВРЕМЯ ФЛИНГА
-    local prevAntiflingState = antiflingstart
     antiflingDisabledForFling = true
 
     local OldPos = nil
@@ -474,6 +472,12 @@ function flingstart(MurderNick)
 
     if THumanoid and THumanoid.Sit then
         warn("[FLING] " .. TargetPlayer.Name .. " is sitting")
+        antiflingDisabledForFling = false
+        return
+    end
+
+    local startTargetPos = TRootPart and TRootPart.Position or (THead and THead.Position) or (Handle and Handle.Position)
+    if not startTargetPos then
         antiflingDisabledForFling = false
         return
     end
@@ -499,16 +503,28 @@ function flingstart(MurderNick)
     end
 
     local SF_SFBasePart = function(BasePart)
-        local TimeToWait = 2
-        local Time = tick()
         local Angle = 0
         repeat
+            -- 1) мёрдер жив?
+            local h = TargetPlayer.Character and TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
+            if not h or h.Health <= 0 then
+                warn("[FLING] Мёрдер умер — стоп флинга")
+                break
+            end
+            -- 2) отлетел > 1000 от старта?
+            local curPos = h.RootPart and h.RootPart.Position or BasePart.Position
+            if (curPos - startTargetPos).Magnitude > 1000 then
+                warn("[FLING] Мёрдер отлетел > 1000 — стоп флинга")
+                break
+            end
+            -- 3) раунд закончился? (GetMurderer вернул nil)
+            local currentMurderer = GetMurderer()
+            if currentMurderer == nil then
+                warn("[FLING] GetMurderer() == nil (раунд закончен) — стоп флинга")
+                break
+            end
+
             if RootPart and THumanoid and TargetPlayer.Character then
-                local h = TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
-                if not h or h.Health <= 0 then
-                    warn("[FLING] Мёрдер умер во время флинга")
-                    break
-                end
                 if BasePart.Velocity.Magnitude < 50 then
                     Angle = Angle + 100
                     SF_FPos(BasePart, CFrame.new(0, 1.5, 0) + THumanoid.MoveDirection * BasePart.Velocity.Magnitude / 1.25, CFrame.Angles(math.rad(Angle), 0, 0))
@@ -540,7 +556,7 @@ function flingstart(MurderNick)
                     task.wait()
                 end
             end
-        until Time + TimeToWait < tick()
+        until false
     end
 
     workspace.FallenPartsDestroyHeight = 0 / 0
@@ -587,7 +603,6 @@ function flingstart(MurderNick)
         workspace.FallenPartsDestroyHeight = _G.FPDH
     end
 
-    -- ВОЗВРАЩАЕМ АНТИФЛИНГ
     antiflingDisabledForFling = false
 end
 
