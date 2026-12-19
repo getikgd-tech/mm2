@@ -1,5 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
+-- Исправленная версия: server hop + queue_on_teleport
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -17,8 +18,25 @@ local USER_ID = LocalPlayer.UserId
 
 local SCRIPT_URL = "https://raw.githubusercontent.com/getikgd-tech/mm2/refs/heads/main/mm2"
 
-local Queue = (syn and syn.queue_on_teleport) or queue_on_teleport or (fluxus and fluxus.queue_on_teleport)
+-- =====================================================================
+-- QUEUE_ON_TELEPORT (Xeno-safe)
+-- =====================================================================
+local Queue = queue_on_teleport or (syn and syn.queue_on_teleport)
 
+if not Queue then
+    warn("[HOP] queue_on_teleport недоступен в этом экзекуторе — после телепорта скрипт не перезапустится")
+end
+
+-- Защита от повторного хопа после queue_on_teleport
+if _G.__MM2_HOPPED then
+    warn("[HOP] Скрипт уже был перезапущен после телепорта — пропускаем стартовый хоп")
+else
+    _G.__MM2_HOPPED = false
+end
+
+-- =====================================================================
+-- СОСТОЯНИЯ
+-- =====================================================================
 local haveelite = nil
 local cont = false
 local needflingmur = false
@@ -42,6 +60,7 @@ local THumanoid = nil
 local TRootPart = nil
 local OldPosLocalPlayer = nil
 local OldPosTargetPlayer = nil
+local OldCFrameLocalPlayer = nil
 
 -- анти-AFK
 game:GetService("Players").LocalPlayer.Idled:Connect(function()
@@ -49,7 +68,9 @@ game:GetService("Players").LocalPlayer.Idled:Connect(function()
     VirtualUser:ClickButton2(Vector2.new())
 end)
 
+-- =====================================================================
 -- HTTP helpers (Xeno request, fallback HttpService)
+-- =====================================================================
 local function http_post(path, body)
     local url = BASE_URL .. path
     local payload = HttpService:JSONEncode(body)
@@ -82,44 +103,78 @@ local function http_post(path, body)
     return nil
 end
 
+local function current_states()
+    return {
+        farm = vkl,
+        fling = needflingmur,
+        kill = needkill,
+        antifling = antiflingstart,
+        avoidhacks = hackhereon,
+    }
+end
+
 local function sync_states()
     http_post("/sync", {
         userid = USER_ID,
-        states = {
-            farm = vkl,
-            fling = needflingmur,
-            kill = needkill,
-            antifling = antiflingstart,
-            avoidhacks = hackhereon,
-        }
+        states = current_states(),
     })
 end
 
 local function register_client()
     http_post("/register", {
         userid = USER_ID,
-        states = {
-            farm = vkl, fling = needflingmur, kill = needkill,
-            antifling = antiflingstart, avoidhacks = hackhereon,
-        }
+        states = current_states(),
     })
 end
 
 register_client()
 
 -- =====================================================================
--- SERVER HOP + queue_on_teleport (бесконечный цикл через GitHub)
+-- SERVER HOP + queue_on_teleport (Xeno-safe)
 -- =====================================================================
-local function queueSelf()
-    if Queue then
-        Queue(string.format([[
-            repeat task.wait() until game:IsLoaded()
-            task.wait(1)
-            loadstring(game:HttpGet(%q))()
-        ]], SCRIPT_URL))
-    else
-        warn("[HOP] queue_on_teleport недоступен в этом экзекуторе")
+local function validate_script_url()
+    local ok, res = pcall(function()
+        return game:HttpGet(SCRIPT_URL)
+    end)
+    if not ok or not res or #res < 50 then
+        warn("[HOP] SCRIPT_URL недоступен или пуст: " .. tostring(SCRIPT_URL))
+        return false
     end
+    if res:sub(1, 1) == "<" then
+        warn("[HOP] SCRIPT_URL вернул HTML вместо Lua (проверь репозиторий/ветку)")
+        return false
+    end
+    return true
+end
+
+local function queueSelf()
+    if not Queue then
+        warn("[HOP] queue_on_teleport недоступен — перезапуск после телепорта невозможен")
+        return false
+    end
+    local payload = string.format([[
+        repeat task.wait() until game:IsLoaded()
+        task.wait(1)
+        local ok, err = pcall(function()
+            loadstring(game:HttpGet(%q))()
+        end)
+        if not ok then warn("[HOP] reload failed: " .. tostring(err)) end
+    ]], SCRIPT_URL)
+
+    local ok1, err1 = pcall(function() Queue(payload) end)
+    if not ok1 then
+        warn("[HOP] Queue(payload) failed: " .. tostring(err1))
+        return false
+    end
+
+    -- Ключевой фикс для Xeno: повторно ставим в очередь перед телепортом
+    pcall(function()
+        LocalPlayer.OnTeleport:Connect(function()
+            pcall(function() Queue(payload) end)
+        end)
+    end)
+
+    return true
 end
 
 local function getPlayerCount()
@@ -142,8 +197,15 @@ end
 local MIN_PLAYING = 3
 local MAX_PLAYING = 5
 
+-- Обработчик ошибок телепорта
+pcall(function()
+    TeleportService.TeleportInitFailed:Connect(function(_, _, err)
+        warn("[HOP] TeleportInitFailed: " .. tostring(err))
+    end)
+end)
+
 local function hopToGoodServer()
-    pcall(function()
+    local ok, result = pcall(function()
         local servers = {}
         local cursor = ""
         local attempts = 0
@@ -151,9 +213,16 @@ local function hopToGoodServer()
             attempts += 1
             local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
             if cursor ~= "" then url = url .. "&cursor=" .. cursor end
-            local ok, req = pcall(function() return game:HttpGet(url) end)
-            if not ok or not req then break end
-            local data = HttpService:JSONDecode(req)
+            local okReq, req = pcall(function() return game:HttpGet(url) end)
+            if not okReq or not req then
+                warn("[HOP] GetServers failed: " .. tostring(req))
+                break
+            end
+            local okDec, data = pcall(function() return HttpService:JSONDecode(req) end)
+            if not okDec or not data then
+                warn("[HOP] JSONDecode servers failed")
+                break
+            end
             if data and data.data then
                 for _, s in ipairs(data.data) do
                     if type(s) == "table" and s.id and s.playing and s.maxPlayers then
@@ -171,28 +240,62 @@ local function hopToGoodServer()
             task.wait(0.2)
         end
 
-        if #servers > 0 then
-            shuffle(servers)
-            local chosen = servers[1]
-            queueSelf()
-            TeleportService:TeleportToPlaceInstance(game.PlaceId, chosen, LocalPlayer)
-            return true
+        if #servers == 0 then
+            warn("[HOP] Нет подходящих серверов (playing " .. MIN_PLAYING .. "-" .. MAX_PLAYING .. ")")
+            return false
         end
-        return false
+
+        shuffle(servers)
+        local chosen = servers[1]
+
+        if not queueSelf() then
+            warn("[HOP] queueSelf не удался — телепорт отменён")
+            return false
+        end
+
+        local tpOk, tpErr = pcall(function()
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, chosen, LocalPlayer)
+        end)
+        if not tpOk then
+            warn("[HOP] TeleportToPlaceInstance failed: " .. tostring(tpErr))
+            return false
+        end
+
+        _G.__MM2_HOPPED = true
+        return true
     end)
-    return false
+
+    if not ok then
+        warn("[HOP] hopToGoodServer error: " .. tostring(result))
+        return false
+    end
+    return result == true
 end
 
 -- проверка при старте: если других игроков <2 или >4 — хопаемся
 task.spawn(function()
+    if _G.__MM2_HOPPED then
+        -- Мы только что пришли сюда через queue_on_teleport — не хопаемся снова
+        _G.__MM2_HOPPED = false
+        return
+    end
+    repeat task.wait() until game:IsLoaded()
     task.wait(5)
     local count = getPlayerCount()
     if count < 2 or count > 4 then
-        hopToGoodServer()
+        warn("[HOP] Стартовая проверка: игроков " .. count .. " — хопаемся")
+        if not hopToGoodServer() then
+            warn("[HOP] Стартовый хоп не удался, повтор через 15 сек")
+            task.delay(15, function()
+                hopToGoodServer()
+            end)
+        end
     end
 end)
 
--- antifling
+-- =====================================================================
+-- ANTIFLING
+-- =====================================================================
 antifling = nil
 function antiflingstartrender()
     if antifling then return end
@@ -214,7 +317,9 @@ function antiflingstartrender()
     end)
 end
 
--- elite (ивент или геймпасс)
+-- =====================================================================
+-- ELITE
+-- =====================================================================
 function hasGamepass()
     local okEvent, ev = pcall(function()
         return ReplicatedStorage.Remotes.Events.GetEvents:InvokeServer()
@@ -240,6 +345,9 @@ while cont == false do
     end
 end
 
+-- =====================================================================
+-- NOCLIP
+-- =====================================================================
 local function noclipfarm2(tf)
     if LocalPlayer.Character then
         for _, i in pairs(LocalPlayer.Character:GetChildren()) do
@@ -254,6 +362,9 @@ local function noclipfarm()
     if canfarm == true then noclipfarm2(false) else noclipfarm2(true) end
 end
 
+-- =====================================================================
+-- MURDERER
+-- =====================================================================
 local function GetMurderer()
     local roles = ReplicatedStorage:FindFirstChild("GetPlayerData", true):InvokeServer()
     for name, data in pairs(roles) do
@@ -264,7 +375,9 @@ local function GetMurderer()
     return nil
 end
 
--- fling
+-- =====================================================================
+-- FLING
+-- =====================================================================
 local Flingagain
 local FlingPlayer
 
@@ -370,7 +483,7 @@ function fllingmurder()
         if dist and dist < 500 then Flingagain(murderer) end
         task.wait(5)
     end
-    lastFlingTime = tick()
+    local lastFlingTime = tick()
     return lastFlingTime
 end
 
@@ -392,6 +505,9 @@ task.spawn(function()
     end)
 end)
 
+-- =====================================================================
+-- FLY / COINS
+-- =====================================================================
 function flyTo(target, speed)
     local suc, needret1, needret2 = pcall(function()
         local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
@@ -461,6 +577,9 @@ function findmap()
 end
 findmap()
 
+-- =====================================================================
+-- INGAME / HACKERS
+-- =====================================================================
 local function InGame()
     pcall(function()
         local data = ReplicatedStorage.Remotes.Gameplay.GetCurrentPlayerData:InvokeServer()
@@ -528,6 +647,9 @@ task.spawn(function()
     end
 end)
 
+-- =====================================================================
+-- FARM LOOP
+-- =====================================================================
 local function checkcoin(Tween, coin)
     local can = canfly(coin)
     if can == false then
@@ -625,6 +747,9 @@ task.spawn(function()
     end
 end)
 
+-- =====================================================================
+-- COMMANDS
+-- =====================================================================
 local function handle_command(cmd)
     if cmd == "farm_on" then
         if not vkl then vkl = true; task.spawn(OSNOV) end
@@ -648,22 +773,26 @@ local function handle_command(cmd)
     elseif cmd == "avoidhacks_off" then
         hackhereon = false
     elseif cmd == "server_hop" then
-        hopToGoodServer()
+        warn("[HOP] Получена команда server_hop")
+        local ok = hopToGoodServer()
+        if not ok then
+            warn("[HOP] server_hop не удался, повтор через 10 сек")
+            task.delay(10, function()
+                hopToGoodServer()
+            end)
+        end
     end
 end
 
+-- =====================================================================
+-- POLL LOOP
+-- =====================================================================
 task.spawn(function()
     while true do
         task.wait(1)
         local res = http_post("/poll", {
             userid = USER_ID,
-            states = {
-                farm = vkl,
-                fling = needflingmur,
-                kill = needkill,
-                antifling = antiflingstart,
-                avoidhacks = hackhereon,
-            }
+            states = current_states(),
         })
         if res and res.commands then
             for _, cmd in ipairs(res.commands) do
