@@ -228,16 +228,13 @@ local function FindAndJoin()
 
     warn("[HOP] Найдено серверов (playing < 4): " .. #Servers)
 
-    if #Servers > 0 then
+    
         local minIdx = math.min(1000, #Servers)
         local maxIdx = math.min(1500, #Servers)
         local chosen = Servers[math.random(minIdx, maxIdx)]
         warn("[HOP] Телепорт на сервер (index " .. tostring(chosen) .. ")")
         TeleportService:TeleportToPlaceInstance(PlaceId, chosen, Players.LocalPlayer)
-    else
-        warn("[HOP] Список пуст — случайный телепорт")
-        TeleportService:Teleport(PlaceId, Players.LocalPlayer)
-    end
+    
 
     lastHopTime = tick()
     hopInProgress = false
