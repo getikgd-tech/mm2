@@ -2,7 +2,7 @@
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
 -- FindAndJoin: 15 страниц, playing < 4, случайный выбор 1000..1500
 -- + фильтр по пингу (API ping + постпроверка реального пинга)
--- + при неудаче берёт следующий сервер, не повторяет тот же
+-- + при неудаче берёт следующий индекс из кэша (1300 -> 1301)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -195,8 +195,9 @@ print("[Requeue] перезапуск настроен")
 -- =====================================================================
 -- SERVER HOP (15 страниц, random 1000..min(1500,#), фильтр по пингу)
 -- =====================================================================
+local cachedServerList = nil
+local cachedIndex = nil
 local lastChosenServerId = nil
-local hopAttemptServerId = nil
 
 local function getPublicServers(maxPages)
     local pages = maxPages or 15
@@ -251,7 +252,8 @@ local function measureRealPing()
     return nil
 end
 
-local function collectSuitableServers(excludeId)
+-- Собирает список подходящих серверов (id) ОДИН РАЗ
+local function buildSuitableServerList()
     local rawServers, rawCount = getPublicServers(15)
     warn("[HOP] Получено сырых серверов: " .. tostring(rawCount))
 
@@ -259,24 +261,19 @@ local function collectSuitableServers(excludeId)
     local skippedByPing = 0
     local noPingField = 0
     local skippedPlaying = 0
-    local skippedExcluded = 0
 
     for _, Srv in ipairs(rawServers) do
         if Srv.playing < 4 and Srv.id ~= game.JobId then
-            if excludeId and Srv.id == excludeId then
-                skippedExcluded += 1
-            else
-                local ping = Srv.ping
-                if type(ping) == "number" then
-                    if ping <= MAX_PING then
-                        Servers[#Servers + 1] = Srv.id
-                    else
-                        skippedByPing += 1
-                    end
-                else
-                    noPingField += 1
+            local ping = Srv.ping
+            if type(ping) == "number" then
+                if ping <= MAX_PING then
                     Servers[#Servers + 1] = Srv.id
+                else
+                    skippedByPing += 1
                 end
+            else
+                noPingField += 1
+                Servers[#Servers + 1] = Srv.id
             end
         else
             skippedPlaying += 1
@@ -286,13 +283,12 @@ local function collectSuitableServers(excludeId)
     warn("[HOP] Подходящих серверов: " .. #Servers
         .. " | отсеяно по ping > " .. MAX_PING .. ": " .. skippedByPing
         .. " | без поля ping: " .. noPingField
-        .. " | отсеяно по playing/JobId: " .. skippedPlaying
-        .. " | исключён прошлый: " .. skippedExcluded)
+        .. " | отсеяно по playing/JobId: " .. skippedPlaying)
 
     if #Servers == 0 then
         warn("[HOP] Нет серверов после фильтра по пингу — fallback без фильтра")
         for _, Srv in ipairs(rawServers) do
-            if Srv.playing < 4 and Srv.id ~= game.JobId and Srv.id ~= excludeId then
+            if Srv.playing < 4 and Srv.id ~= game.JobId then
                 Servers[#Servers + 1] = Srv.id
             end
         end
@@ -302,30 +298,49 @@ local function collectSuitableServers(excludeId)
     return Servers
 end
 
+-- Берёт следующий сервер из кэша (или создаёт кэш и берёт случайный)
+local function getNextServer()
+    if not cachedServerList or #cachedServerList == 0 then
+        cachedServerList = buildSuitableServerList()
+        if #cachedServerList == 0 then
+            return nil
+        end
+        local minIdx = math.min(1000, #cachedServerList)
+        local maxIdx = math.min(1500, #cachedServerList)
+        cachedIndex = math.random(minIdx, maxIdx)
+    else
+        cachedIndex = cachedIndex + 1
+        if cachedIndex > #cachedServerList then
+            warn("[HOP] Список серверов кончился — пересобираем")
+            cachedServerList = buildSuitableServerList()
+            cachedIndex = nil
+            if #cachedServerList == 0 then
+                return nil
+            end
+            local minIdx = math.min(1000, #cachedServerList)
+            local maxIdx = math.min(1500, #cachedServerList)
+            cachedIndex = math.random(minIdx, maxIdx)
+        end
+    end
+
+    local chosen = cachedServerList[cachedIndex]
+    warn("[HOP] Выбран сервер index " .. tostring(cachedIndex) .. " из " .. #cachedServerList .. " (" .. tostring(chosen) .. ")")
+    return chosen
+end
+
 local function FindAndJoin()
     if hopInProgress then return false end
     hopInProgress = true
 
-    local Servers = collectSuitableServers(lastChosenServerId)
-
-    if #Servers == 0 then
-        warn("[HOP] С исключением прошлого сервера пусто — берём без исключения")
-        Servers = collectSuitableServers(nil)
-    end
-
-    if #Servers == 0 then
-        warn("[HOP] Совсем нет серверов — пропускаем хоп")
+    local chosen = getNextServer()
+    if not chosen then
+        warn("[HOP] Нет серверов — пропускаем хоп")
         hopInProgress = false
         return false
     end
 
-    local minIdx = math.min(1000, #Servers)
-    local maxIdx = math.min(1500, #Servers)
-    local chosen = Servers[math.random(minIdx, maxIdx)]
-
     lastChosenServerId = chosen
-    hopAttemptServerId = chosen
-    warn("[HOP] Телепорт на сервер (index " .. tostring(chosen) .. ", всего " .. #Servers .. ")")
+    warn("[HOP] Телепорт на сервер " .. tostring(chosen))
     TeleportService:TeleportToPlaceInstance(PlaceId, chosen, Players.LocalPlayer)
 
     lastHopTime = tick()
