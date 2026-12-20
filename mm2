@@ -1,10 +1,9 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Server hop:
---   1) игроков <= 1      -> сразу
---   2) скорость < 500    -> только после 5 минут
---   3) игроков > 6       -> сразу
--- Флинг: SkidFling (0/0 FallenPartsDestroyHeight, антифлинг off)
+-- Флинг: ТОЧНО логика Touch Fling (Velocity * 10000 + movel)
+-- Условие: после смерти, мёрдер жив, <1000 от старта, GetMurderer ~= nil
+-- Антифлинг отключается на время флинга
+-- Server hop: <=1 сразу; >6 сразу; speed<500 после 5 мин
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -70,8 +69,8 @@ local visitedServers = {}
 local hopInProgress = false
 local antiflingDisabledForFling = false
 
-local NO_HOP_AFTER_START = 300   -- 5 минут для условия по скорости
-local MIN_SPEED_THRESHOLD = 500  -- порог скорости
+local NO_HOP_AFTER_START = 300
+local MIN_SPEED_THRESHOLD = 500
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -163,7 +162,7 @@ local function register_client()
 end
 
 -- =====================================================================
--- SERVER HOP (партии по 10 страниц)
+-- SERVER HOP
 -- =====================================================================
 local function shuffle(t)
     for i = #t, 2, -1 do
@@ -231,7 +230,6 @@ local function FindAndJoin()
             end
 
             for _, Srv in ipairs(Data.data or {}) do
-                -- Цель: после входа суммарно 3 игрока => до входа playing == 2
                 if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
                     batchServers[#batchServers + 1] = Srv.id
                 end
@@ -269,7 +267,7 @@ local function FindAndJoin()
         task.wait(math.random(1, 5) / 10)
         TeleportService:TeleportToPlaceInstance(PlaceId, chosen, LocalPlayer)
     else
-        warn("[HOP] Подходящих серверов нет — повтор через 10 сек (без fallback)")
+        warn("[HOP] Подходящих серверов нет — повтор через 10 сек")
         hopInProgress = false
         task.delay(10, function()
             FindAndJoin()
@@ -305,10 +303,7 @@ pcall(function()
 end)
 
 -- =====================================================================
--- ПРОВЕРКА ИГРОКОВ И СКОРОСТИ -> SERVER HOP
--- 1) total <= 1   -> сразу
--- 2) speed < 500  -> только после 5 минут
--- 3) total > 6    -> сразу
+-- ПРОВЕРКА ИГРОКОВ / СКОРОСТИ -> SERVER HOP
 -- =====================================================================
 task.spawn(function()
     repeat task.wait() until game:IsLoaded()
@@ -332,7 +327,6 @@ task.spawn(function()
             needHop = true
             reason = "игроков > 6 (сразу)"
         elseif elapsed > NO_HOP_AFTER_START then
-            -- условие по скорости только после 5 минут
             local char = LocalPlayer.Character
             local root = char and char:FindFirstChild("HumanoidRootPart")
             if root then
@@ -469,10 +463,10 @@ task.spawn(function()
 end)
 
 -- =====================================================================
--- FLING (SkidFling, с FallenPartsDestroyHeight = 0/0)
--- Условия: мёрдер жив, < 1000 от старта, GetMurderer() ~= nil
+-- FLING (ТОЧНО логика Touch Fling)
 -- =====================================================================
-_G.FPDH = workspace.FallenPartsDestroyHeight
+local touchFlingRunning = false
+local touchFlingThread = nil
 
 function flingstart(MurderNick)
     local TargetPlayer = Players:FindFirstChild(MurderNick)
@@ -480,165 +474,67 @@ function flingstart(MurderNick)
 
     local targetHum = TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
     if not targetHum or targetHum.Health <= 0 then
-        warn("[FLING] Мёрдер мёртв — флинг отменён")
+        warn("[FLING] Мёрдер мёртв — отмена")
         return
     end
 
-    local Character = LocalPlayer.Character
-    local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
-    local RootPart = Humanoid and Humanoid.RootPart
-    local TCharacter = TargetPlayer.Character
-    if not TCharacter then return end
+    local trp = TargetPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not trp then return end
 
-    local THumanoid = TCharacter:FindFirstChildOfClass("Humanoid")
-    local TRootPart = THumanoid and THumanoid.RootPart
-    local THead = TCharacter:FindFirstChild("Head")
-    local Accessory = TCharacter:FindFirstChildOfClass("Accessory")
-    local Handle = Accessory and Accessory:FindFirstChild("Handle")
-
-    if not (Character and Humanoid and RootPart) then return end
+    local startTargetPos = trp.Position
 
     antiflingDisabledForFling = true
+    touchFlingRunning = true
 
-    local OldPos = nil
-    if RootPart.Velocity.Magnitude < 50 and Humanoid.FloorMaterial ~= Enum.Material.Air then
-        OldPos = RootPart.CFrame
-    end
+    local movel = 0.1
+    local lp = Players.LocalPlayer
 
-    if THumanoid and THumanoid.Sit then
-        warn("[FLING] " .. TargetPlayer.Name .. " is sitting")
-        antiflingDisabledForFling = false
-        return
-    end
+    local function loop()
+        while touchFlingRunning do
+            RunService.Heartbeat:Wait()
 
-    local startTargetPos = TRootPart and TRootPart.Position or (THead and THead.Position) or (Handle and Handle.Position)
-    if not startTargetPos then
-        antiflingDisabledForFling = false
-        return
-    end
-
-    if THead then
-        workspace.CurrentCamera.CameraSubject = THead
-    elseif Handle then
-        workspace.CurrentCamera.CameraSubject = Handle
-    elseif THumanoid and TRootPart then
-        workspace.CurrentCamera.CameraSubject = THumanoid
-    end
-
-    if not TCharacter:FindFirstChildWhichIsA("BasePart") then
-        antiflingDisabledForFling = false
-        return
-    end
-
-    local SF_FPos = function(BasePart, Pos, Ang)
-        RootPart.CFrame = CFrame.new(BasePart.Position) * Pos * Ang
-        Character:SetPrimaryPartCFrame(CFrame.new(BasePart.Position) * Pos * Ang)
-        RootPart.Velocity = Vector3.new(9e7, 9e7 * 10, 9e7)
-        RootPart.RotVelocity = Vector3.new(9e8, 9e8, 9e8)
-    end
-
-    local SF_SFBasePart = function(BasePart)
-        local Angle = 0
-        repeat
             -- 1) мёрдер жив?
-            local h = TargetPlayer.Character and TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
-            if not h or h.Health <= 0 then
-                warn("[FLING] Мёрдер умер — стоп флинга")
+            local th = TargetPlayer.Character and TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
+            if not th or th.Health <= 0 then
+                warn("[FLING] Мёрдер умер — стоп")
+                touchFlingRunning = false
                 break
             end
-            -- 2) отлетел > 1000 от старта?
-            local curPos = h.RootPart and h.RootPart.Position or BasePart.Position
-            if (curPos - startTargetPos).Magnitude > 1000 then
-                warn("[FLING] Мёрдер отлетел > 1000 — стоп флинга")
+            -- 2) отлетел > 1000?
+            local tr = th.RootPart
+            if not tr then
+                touchFlingRunning = false
                 break
             end
-            -- 3) раунд закончился? (GetMurderer вернул nil)
-            local currentMurderer = GetMurderer()
-            if currentMurderer == nil then
-                warn("[FLING] GetMurderer() == nil (раунд закончен) — стоп флинга")
+            if (tr.Position - startTargetPos).Magnitude > 1000 then
+                warn("[FLING] Мёрдер отлетел > 1000 — стоп")
+                touchFlingRunning = false
+                break
+            end
+            -- 3) раунд закончился?
+            if GetMurderer() == nil then
+                warn("[FLING] GetMurderer() == nil — стоп")
+                touchFlingRunning = false
                 break
             end
 
-            if RootPart and THumanoid and TargetPlayer.Character then
-                if BasePart.Velocity.Magnitude < 50 then
-                    Angle = Angle + 100
-                    SF_FPos(BasePart, CFrame.new(0, 1.5, 0) + THumanoid.MoveDirection * BasePart.Velocity.Magnitude / 1.25, CFrame.Angles(math.rad(Angle), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, -1.5, 0) + THumanoid.MoveDirection * BasePart.Velocity.Magnitude / 1.25, CFrame.Angles(math.rad(Angle), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, 1.5, 0) + THumanoid.MoveDirection * BasePart.Velocity.Magnitude / 1.25, CFrame.Angles(math.rad(Angle), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, -1.5, 0) + THumanoid.MoveDirection * BasePart.Velocity.Magnitude / 1.25, CFrame.Angles(math.rad(Angle), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, 1.5, 0) + THumanoid.MoveDirection, CFrame.Angles(math.rad(Angle), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, -1.5, 0) + THumanoid.MoveDirection, CFrame.Angles(math.rad(Angle), 0, 0))
-                    task.wait()
-                else
-                    SF_FPos(BasePart, CFrame.new(0, 1.5, THumanoid.WalkSpeed), CFrame.Angles(math.rad(90), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, -1.5, -THumanoid.WalkSpeed), CFrame.Angles(0, 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, 1.5, THumanoid.WalkSpeed), CFrame.Angles(math.rad(90), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(90), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(90), 0, 0))
-                    task.wait()
-                    SF_FPos(BasePart, CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0))
-                    task.wait()
-                end
+            local c = lp.Character
+            local hrp = c and c:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local vel = hrp.Velocity
+                hrp.Velocity = vel * 10000 + Vector3.new(0, 10000, 0)
+                RunService.RenderStepped:Wait()
+                hrp.Velocity = vel
+                RunService.Stepped:Wait()
+                hrp.Velocity = vel + Vector3.new(0, movel, 0)
+                movel = -movel
             end
-        until false
-    end
-
-    workspace.FallenPartsDestroyHeight = 0 / 0
-
-    local bv = Instance.new("BodyVelocity")
-    bv.Name = "FlingBV"
-    bv.Parent = RootPart
-    bv.Velocity = Vector3.new(0, 0, 0)
-    bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
-
-    Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
-
-    if TRootPart then
-        SF_SFBasePart(TRootPart)
-    elseif THead then
-        SF_SFBasePart(THead)
-    elseif Handle then
-        SF_SFBasePart(Handle)
-    else
-        warn("[FLING] " .. TargetPlayer.Name .. " has no valid parts")
-        bv:Destroy()
-        Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
+        end
         antiflingDisabledForFling = false
-        return
     end
 
-    bv:Destroy()
-    Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
-    workspace.CurrentCamera.CameraSubject = Humanoid
-
-    if OldPos then
-        local restoreTime = tick()
-        repeat
-            RootPart.CFrame = OldPos * CFrame.new(0, .5, 0)
-            Character:SetPrimaryPartCFrame(OldPos * CFrame.new(0, .5, 0))
-            Humanoid:ChangeState("GettingUp")
-            for _, part in pairs(Character:GetChildren()) do
-                if part:IsA("BasePart") then
-                    part.Velocity, part.RotVelocity = Vector3.new(), Vector3.new()
-                end
-            end
-            task.wait()
-        until (RootPart.Position - OldPos.p).Magnitude < 25 or tick() - restoreTime > 1
-        workspace.FallenPartsDestroyHeight = _G.FPDH
-    end
-
-    antiflingDisabledForFling = false
+    touchFlingThread = coroutine.create(loop)
+    coroutine.resume(touchFlingThread)
 end
 
 function fllingmurder()
@@ -659,7 +555,7 @@ function fllingmurder()
     return tick()
 end
 
--- Флинг только после смерти и если мёрдер жив
+-- Флинг после смерти и если мёрдер жив
 task.spawn(function()
     local lastFlingTime = 0
     while true do
@@ -677,10 +573,10 @@ task.spawn(function()
                 end
             end
             if alive then
-                warn("[FLING] Ты мёртв, мёрдер жив — запускаю флинг")
+                warn("[FLING] Ты мёртв, мёрдер жив — запускаю Touch Fling")
                 lastFlingTime = fllingmurder()
             else
-                warn("[FLING] Ты мёртв, но мёрдер мёртв/вышел — флинг не запускаю")
+                warn("[FLING] Ты мёртв, но мёрдер мёртв/вышел — пропуск")
                 lastFlingTime = tick()
             end
         end
@@ -944,6 +840,7 @@ handle_command = function(cmd)
         needflingmur = true
     elseif cmd == "fling_off" then
         needflingmur = false
+        touchFlingRunning = false
     elseif cmd == "kill_on" then
         needkill = true
     elseif cmd == "kill_off" then
