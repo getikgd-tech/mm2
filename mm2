@@ -2,6 +2,7 @@
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
 -- FindAndJoin: 15 страниц, playing < 4, случайный выбор 1000..1500
 -- + фильтр по пингу (API ping + постпроверка реального пинга)
+-- + при неудаче берёт следующий сервер, не повторяет тот же
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -68,8 +69,8 @@ local NO_HOP_AFTER_START = 300
 local MIN_FARM_SPEED = 500
 
 -- пинг-фильтр
-local MAX_PING = 150            -- мс, сервера с API-ping выше — пропускаем
-local REAL_PING_CHECK_DELAY = 8 -- сек после телепорта до проверки реального пинга
+local MAX_PING = 150
+local REAL_PING_CHECK_DELAY = 8
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -194,6 +195,9 @@ print("[Requeue] перезапуск настроен")
 -- =====================================================================
 -- SERVER HOP (15 страниц, random 1000..min(1500,#), фильтр по пингу)
 -- =====================================================================
+local lastChosenServerId = nil
+local hopAttemptServerId = nil
+
 local function getPublicServers(maxPages)
     local pages = maxPages or 15
     local Servers, Cursor = {}, ""
@@ -247,10 +251,7 @@ local function measureRealPing()
     return nil
 end
 
-local function FindAndJoin()
-    if hopInProgress then return end
-    hopInProgress = true
-
+local function collectSuitableServers(excludeId)
     local rawServers, rawCount = getPublicServers(15)
     warn("[HOP] Получено сырых серверов: " .. tostring(rawCount))
 
@@ -258,20 +259,24 @@ local function FindAndJoin()
     local skippedByPing = 0
     local noPingField = 0
     local skippedPlaying = 0
+    local skippedExcluded = 0
 
     for _, Srv in ipairs(rawServers) do
         if Srv.playing < 4 and Srv.id ~= game.JobId then
-            local ping = Srv.ping
-            if type(ping) == "number" then
-                if ping <= MAX_PING then
-                    Servers[#Servers + 1] = Srv.id
-                else
-                    skippedByPing += 1
-                end
+            if excludeId and Srv.id == excludeId then
+                skippedExcluded += 1
             else
-                -- API не вернул ping — не фильтруем, но считаем
-                noPingField += 1
-                Servers[#Servers + 1] = Srv.id
+                local ping = Srv.ping
+                if type(ping) == "number" then
+                    if ping <= MAX_PING then
+                        Servers[#Servers + 1] = Srv.id
+                    else
+                        skippedByPing += 1
+                    end
+                else
+                    noPingField += 1
+                    Servers[#Servers + 1] = Srv.id
+                end
             end
         else
             skippedPlaying += 1
@@ -281,40 +286,56 @@ local function FindAndJoin()
     warn("[HOP] Подходящих серверов: " .. #Servers
         .. " | отсеяно по ping > " .. MAX_PING .. ": " .. skippedByPing
         .. " | без поля ping: " .. noPingField
-        .. " | отсеяно по playing/JobId: " .. skippedPlaying)
+        .. " | отсеяно по playing/JobId: " .. skippedPlaying
+        .. " | исключён прошлый: " .. skippedExcluded)
 
-    -- Fallback: если по пингу отсеялось всё — берём без фильтра
     if #Servers == 0 then
         warn("[HOP] Нет серверов после фильтра по пингу — fallback без фильтра")
         for _, Srv in ipairs(rawServers) do
-            if Srv.playing < 4 and Srv.id ~= game.JobId then
+            if Srv.playing < 4 and Srv.id ~= game.JobId and Srv.id ~= excludeId then
                 Servers[#Servers + 1] = Srv.id
             end
         end
         warn("[HOP] Fallback: серверов без фильтра: " .. #Servers)
     end
 
+    return Servers
+end
+
+local function FindAndJoin()
+    if hopInProgress then return false end
+    hopInProgress = true
+
+    local Servers = collectSuitableServers(lastChosenServerId)
+
+    if #Servers == 0 then
+        warn("[HOP] С исключением прошлого сервера пусто — берём без исключения")
+        Servers = collectSuitableServers(nil)
+    end
+
     if #Servers == 0 then
         warn("[HOP] Совсем нет серверов — пропускаем хоп")
         hopInProgress = false
-        return
+        return false
     end
 
     local minIdx = math.min(1000, #Servers)
     local maxIdx = math.min(1500, #Servers)
     local chosen = Servers[math.random(minIdx, maxIdx)]
+
+    lastChosenServerId = chosen
+    hopAttemptServerId = chosen
     warn("[HOP] Телепорт на сервер (index " .. tostring(chosen) .. ", всего " .. #Servers .. ")")
     TeleportService:TeleportToPlaceInstance(PlaceId, chosen, Players.LocalPlayer)
 
     lastHopTime = tick()
     hopInProgress = false
 
-    -- Постпроверка реального пинга после загрузки на сервер
     task.spawn(function()
         task.wait(REAL_PING_CHECK_DELAY)
         local realPing = measureRealPing()
         if realPing and realPing > MAX_PING then
-            warn("[HOP] Реальный пинг " .. math.floor(realPing) .. " мс > " .. MAX_PING .. " мс — хопаемся снова")
+            warn("[HOP] Реальный пинг " .. math.floor(realPing) .. " мс > " .. MAX_PING .. " мс — берём следующий сервер")
             if (tick() - lastHopTime > 30) and not hopInProgress then
                 hopToGoodServer()
             end
@@ -322,6 +343,8 @@ local function FindAndJoin()
             warn("[HOP] Реальный пинг: " .. tostring(realPing and math.floor(realPing) or "n/a") .. " мс — ок")
         end
     end)
+
+    return true
 end
 
 local function hopToGoodServer()
@@ -342,7 +365,7 @@ pcall(function()
             warn("[HOP] Teleport error: " .. tostring(msg))
             task.wait(0.5)
             hopInProgress = false
-            FindAndJoin()
+            hopToGoodServer()
         end
     end)
 end)
@@ -913,13 +936,7 @@ handle_command = function(cmd)
         hackhereon = false
     elseif cmd == "server_hop" then
         warn("[HOP] Получена команда server_hop")
-        local ok = hopToGoodServer()
-        if not ok then
-            warn("[HOP] server_hop не удался, повтор через 10 сек")
-            task.delay(10, function()
-                hopToGoodServer()
-            end)
-        end
+        hopToGoodServer()
     end
 end
 
