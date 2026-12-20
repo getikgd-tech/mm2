@@ -1,6 +1,8 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Флинг: BodyAngularVelocity (fling из IY) + телепорт к мёрдеру
+-- Хоп: <=1 сразу; >6 сразу; скорость фарма <500 после 5 мин
+-- FindAndJoin: 10 стр, playing<4, Servers[min(1000,#)]
+-- Requeue: один раз при старте (queue_on_teleport)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -59,7 +61,6 @@ local stats = {
 
 local cachedMurderer = nil
 local lastHopTime = 0
-local visitedServers = {}
 local hopInProgress = false
 local antiflingDisabledForFling = false
 
@@ -178,54 +179,31 @@ local function coinsave(coinnumber)
 end
 
 -- =====================================================================
--- SERVER HOP
+-- REQUEUE (один раз при старте, как в проверенном)
 -- =====================================================================
-local function shuffle(t)
-    for i = #t, 2, -1 do
-        local j = math.random(1, i)
-        t[i], t[j] = t[j], t[i]
-    end
-    return t
-end
+queue_on_teleport(string.format(
+    'loadstring(game:HttpGet(%q))()',
+    SCRIPT_URL
+))
+print("[Requeue] перезапуск настроен")
 
-local function queueSelf()
-    local ok = pcall(function()
-        queue_on_teleport(string.format(
-            'loadstring(game:HttpGet(%q))()',
-            SCRIPT_URL
-        ))
-    end)
-    if ok then
-        print("[Requeue] перезапуск настроен")
-    else
-        warn("[HOP] queue_on_teleport failed")
-    end
-end
-
-local FindAndJoin -- forward
-
+-- =====================================================================
+-- SERVER HOP (точная логика из проверенного)
+-- =====================================================================
 local function FindAndJoin()
     if hopInProgress then return end
     hopInProgress = true
 
-    task.wait(math.random(5, 25) / 10)
+    local Servers, Cursor = {}, ""
 
-    local Servers = {}
-    local Cursor = ""
-    local MIN_PAGE = 5
-    local MAX_TOTAL_PAGES = 60
-    local totalPages = 0
-
-    while totalPages < MAX_TOTAL_PAGES do
-        totalPages += 1
-
-        local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
-        if Cursor ~= "" then Url ..= "&cursor=" .. Cursor end
+    for _ = 1, 10 do
+        local Url = "https://games.roblox.com/v1/games/"..PlaceId.."/servers/Public?limit=100&sortOrder=Asc"
+        if Cursor ~= "" then Url ..= "&cursor="..Cursor end
 
         local ok, r = pcall(request, {Url = Url, Method = "GET"})
         if not (ok and r and r.StatusCode == 200) then
             local code = r and r.StatusCode or "nil"
-            warn("[HOP] API fail: " .. tostring(code) .. " (стр. " .. totalPages .. ")")
+            warn("[HOP] API fail: " .. tostring(code))
             if code == 429 then
                 warn("[HOP] Rate limited, ждём 20 сек...")
                 task.wait(20)
@@ -235,51 +213,31 @@ local function FindAndJoin()
 
         local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
         if not okDec or not Data then
-            warn("[HOP] JSONDecode failed (стр. " .. totalPages .. ")")
+            warn("[HOP] JSONDecode failed")
             break
         end
 
-        if totalPages >= MIN_PAGE then
-            for _, Srv in ipairs(Data.data or {}) do
-                if Srv.playing >= 1 and Srv.playing <= 4
-                   and Srv.id ~= game.JobId
-                   and not visitedServers[Srv.id] then
-                    Servers[#Servers + 1] = Srv.id
-                end
-            end
-            if #Servers > 0 then
-                break
+        for _, Srv in ipairs(Data.data or {}) do
+            if Srv.playing < 4 and Srv.id ~= game.JobId then
+                Servers[#Servers + 1] = Srv.id
             end
         end
 
         Cursor = Data.nextPageCursor or ""
-        if Cursor == "" then
-            warn("[HOP] Курсор кончился на странице " .. totalPages)
-            break
-        end
+        if Cursor == "" then break end
         task.wait(0.2)
     end
 
-    warn("[HOP] Итого найдено серверов (playing 1-4): " .. #Servers ..
-         " (всего страниц: " .. totalPages .. ", сбор с " .. MIN_PAGE .. ")")
+    warn("[HOP] Найдено серверов (playing < 4): " .. #Servers)
 
     if #Servers > 0 then
-        shuffle(Servers)
-        local chosen = Servers[1]
-        visitedServers[chosen] = true
-        warn("[HOP] Телепорт на сервер: " .. tostring(chosen))
-        queueSelf()
-        task.wait(math.random(1, 5) / 10)
-        TeleportService:TeleportToPlaceInstance(PlaceId, chosen, LocalPlayer)
+        TeleportService:TeleportToPlaceInstance(PlaceId, Servers[math.min(1000, #Servers)], Players.LocalPlayer)
     else
-        warn("[HOP] Подходящих серверов нет — повтор через 10 сек")
-        hopInProgress = false
-        task.delay(10, function()
-            FindAndJoin()
-        end)
-        return
+        warn("[HOP] Список пуст — случайный телепорт")
+        TeleportService:Teleport(PlaceId, Players.LocalPlayer)
     end
 
+    lastHopTime = tick()
     hopInProgress = false
 end
 
@@ -292,7 +250,6 @@ local function hopToGoodServer()
         hopInProgress = false
         return false
     end
-    lastHopTime = tick()
     return true
 end
 
@@ -308,7 +265,7 @@ pcall(function()
 end)
 
 -- =====================================================================
--- ПРОВЕРКА ХОПА
+-- ЛОГИКА ХОПА
 -- =====================================================================
 task.spawn(function()
     repeat task.wait() until game:IsLoaded()
@@ -465,30 +422,10 @@ task.spawn(function()
 end)
 
 -- =====================================================================
--- FLING (BodyAngularVelocity, как в IY `fling`) + телепорт к мёрдеру
+-- FLING (Touch Fling / walkfling) + телепорт к мёрдеру каждый кадр
 -- =====================================================================
-local flinging = false
-local flingDied = nil
-
-local function stop_fling()
-    flinging = false
-    if flingDied then
-        flingDied:Disconnect()
-        flingDied = nil
-    end
-    task.wait(0.1)
-    local speakerChar = LocalPlayer.Character
-    if not speakerChar then return end
-    for _, v in next, speakerChar:GetDescendants() do
-        if v:IsA("BasePart") then
-            v.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0.3, 0.5)
-            v.Massless = false
-            v.Velocity = Vector3.zero
-        elseif v:IsA("BodyAngularVelocity") then
-            v:Destroy()
-        end
-    end
-end
+local touchFlingRunning = false
+local touchFlingThread = nil
 
 function flingstart(MurderNick)
     local TargetPlayer = Players:FindFirstChild(MurderNick)
@@ -502,78 +439,61 @@ function flingstart(MurderNick)
 
     local trp = TargetPlayer.Character:FindFirstChild("HumanoidRootPart")
     if not trp then return end
+
     local startTargetPos = trp.Position
 
     antiflingDisabledForFling = true
+    touchFlingRunning = true
 
-    -- CustomPhysicalProperties для всех частей
-    for _, child in next, LocalPlayer.Character:GetDescendants() do
-        if child:IsA("BasePart") then
-            child.CustomPhysicalProperties = PhysicalProperties.new(100, 0.3, 0.5)
-        end
-    end
+    local movel = 0.1
+    local lp = Players.LocalPlayer
 
-    local bambam = Instance.new("BodyAngularVelocity")
-    bambam.Name = tostring(math.random(1, 999999))
-    bambam.Parent = LocalPlayer.Character.HumanoidRootPart
-    bambam.AngularVelocity = Vector3.new(0, 99999, 0)
-    bambam.MaxTorque = Vector3.new(0, math.huge, 0)
-    bambam.P = math.huge
+    local function loop()
+        while touchFlingRunning do
+            RunService.Heartbeat:Wait()
 
-    for i, v in next, LocalPlayer.Character:GetChildren() do
-        if v:IsA("BasePart") then
-            v.Massless = true
-            v.Velocity = Vector3.zero
-        end
-    end
-
-    flinging = true
-
-    local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-    if humanoid then
-        flingDied = humanoid.Died:Connect(function()
-            stop_fling()
-        end)
-    end
-
-    -- Цикл флинга (как в IY) + телепорт к мёрдеру каждый кадр
-    task.spawn(function()
-        while flinging do
-            -- проверка мёрдера
             local th = TargetPlayer.Character and TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
             if not th or th.Health <= 0 then
                 warn("[FLING] Мёрдер умер — стоп")
-                stop_fling()
+                touchFlingRunning = false
                 break
             end
             local tr = th.RootPart
             if not tr then
-                stop_fling()
+                touchFlingRunning = false
                 break
             end
             if (tr.Position - startTargetPos).Magnitude > 1000 then
                 warn("[FLING] Мёрдер отлетел > 1000 — стоп")
-                stop_fling()
+                touchFlingRunning = false
                 break
             end
             if GetMurderer() == nil then
                 warn("[FLING] GetMurderer() == nil — стоп")
-                stop_fling()
+                touchFlingRunning = false
                 break
             end
 
-            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            local c = lp.Character
+            local hrp = c and c:FindFirstChild("HumanoidRootPart")
             if hrp then
+                -- ТЕЛЕПОРТ К МЁРДЕРУ КАЖДЫЙ КАДР
                 hrp.CFrame = CFrame.new(tr.Position)
-            end
 
-            bambam.AngularVelocity = Vector3.new(0, 99999, 0)
-            task.wait(.2)
-            bambam.AngularVelocity = Vector3.new(0, 0, 0)
-            task.wait(.1)
+                local vel = hrp.Velocity
+                hrp.Velocity = vel * 10000 + Vector3.new(0, 10000, 0)
+                RunService.RenderStepped:Wait()
+                hrp.Velocity = vel
+                RunService.Stepped:Wait()
+                hrp.Velocity = vel + Vector3.new(0, movel, 0)
+                movel = -movel
+            end
         end
         antiflingDisabledForFling = false
-    end)
+    end
+
+    touchFlingThread = coroutine.create(loop)
+    coroutine.resume(touchFlingThread)
 end
 
 function fllingmurder()
@@ -611,7 +531,7 @@ task.spawn(function()
                 end
             end
             if alive then
-                warn("[FLING] Ты мёртв, мёрдер жив — запускаю BodyAngularVelocity fling")
+                warn("[FLING] Ты мёртв, мёрдер жив — запускаю Touch Fling")
                 lastFlingTime = fllingmurder()
             else
                 warn("[FLING] Ты мёртв, но мёрдер мёртв/вышел — пропуск")
@@ -895,7 +815,7 @@ handle_command = function(cmd)
         needflingmur = true
     elseif cmd == "fling_off" then
         needflingmur = false
-        stop_fling()
+        touchFlingRunning = false
     elseif cmd == "kill_on" then
         needkill = true
     elseif cmd == "kill_off" then
