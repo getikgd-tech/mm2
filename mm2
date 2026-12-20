@@ -1,6 +1,7 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
 -- FindAndJoin: 15 страниц, playing < 4, случайный выбор 1000..1500
+-- + фильтр по пингу (API ping + постпроверка реального пинга)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -12,6 +13,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 local GuiService = game:GetService("GuiService")
+local Stats = game:GetService("Stats")
 
 local LocalPlayer = Players.LocalPlayer
 local BASE_URL = "http://127.0.0.1:5000"
@@ -64,6 +66,10 @@ local antiflingDisabledForFling = false
 
 local NO_HOP_AFTER_START = 300
 local MIN_FARM_SPEED = 500
+
+-- пинг-фильтр
+local MAX_PING = 150            -- мс, сервера с API-ping выше — пропускаем
+local REAL_PING_CHECK_DELAY = 8 -- сек после телепорта до проверки реального пинга
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -186,15 +192,14 @@ queue_on_teleport(string.format(
 print("[Requeue] перезапуск настроен")
 
 -- =====================================================================
--- SERVER HOP (15 страниц, random 1000..min(1500,#))
+-- SERVER HOP (15 страниц, random 1000..min(1500,#), фильтр по пингу)
 -- =====================================================================
-local function FindAndJoin()
-    if hopInProgress then return end
-    hopInProgress = true
-
+local function getPublicServers(maxPages)
+    local pages = maxPages or 15
     local Servers, Cursor = {}, ""
+    local rawCount = 0
 
-    for _ = 1, 15 do
+    for _ = 1, pages do
         local Url = "https://games.roblox.com/v1/games/"..PlaceId.."/servers/Public?limit=100&sortOrder=Asc"
         if Cursor ~= "" then Url ..= "&cursor="..Cursor end
 
@@ -216,9 +221,8 @@ local function FindAndJoin()
         end
 
         for _, Srv in ipairs(Data.data or {}) do
-            if Srv.playing < 4 and Srv.id ~= game.JobId then
-                Servers[#Servers + 1] = Srv.id
-            end
+            rawCount += 1
+            Servers[#Servers + 1] = Srv
         end
 
         Cursor = Data.nextPageCursor or ""
@@ -226,18 +230,98 @@ local function FindAndJoin()
         task.wait(0.2)
     end
 
-    warn("[HOP] Найдено серверов (playing < 4): " .. #Servers)
+    return Servers, rawCount
+end
 
-    
-        local minIdx = math.min(1000, #Servers)
-        local maxIdx = math.min(1500, #Servers)
-        local chosen = Servers[math.random(minIdx, maxIdx)]
-        warn("[HOP] Телепорт на сервер (index " .. tostring(chosen) .. ")")
-        TeleportService:TeleportToPlaceInstance(PlaceId, chosen, Players.LocalPlayer)
-    
+local function measureRealPing()
+    local ok, val = pcall(function()
+        local item = Stats.Network.ServerStatsItem["Data Ping"]
+        if item then
+            return item:GetValue()
+        end
+        return nil
+    end)
+    if ok and type(val) == "number" then
+        return val
+    end
+    return nil
+end
+
+local function FindAndJoin()
+    if hopInProgress then return end
+    hopInProgress = true
+
+    local rawServers, rawCount = getPublicServers(15)
+    warn("[HOP] Получено сырых серверов: " .. tostring(rawCount))
+
+    local Servers = {}
+    local skippedByPing = 0
+    local noPingField = 0
+    local skippedPlaying = 0
+
+    for _, Srv in ipairs(rawServers) do
+        if Srv.playing < 4 and Srv.id ~= game.JobId then
+            local ping = Srv.ping
+            if type(ping) == "number" then
+                if ping <= MAX_PING then
+                    Servers[#Servers + 1] = Srv.id
+                else
+                    skippedByPing += 1
+                end
+            else
+                -- API не вернул ping — не фильтруем, но считаем
+                noPingField += 1
+                Servers[#Servers + 1] = Srv.id
+            end
+        else
+            skippedPlaying += 1
+        end
+    end
+
+    warn("[HOP] Подходящих серверов: " .. #Servers
+        .. " | отсеяно по ping > " .. MAX_PING .. ": " .. skippedByPing
+        .. " | без поля ping: " .. noPingField
+        .. " | отсеяно по playing/JobId: " .. skippedPlaying)
+
+    -- Fallback: если по пингу отсеялось всё — берём без фильтра
+    if #Servers == 0 then
+        warn("[HOP] Нет серверов после фильтра по пингу — fallback без фильтра")
+        for _, Srv in ipairs(rawServers) do
+            if Srv.playing < 4 and Srv.id ~= game.JobId then
+                Servers[#Servers + 1] = Srv.id
+            end
+        end
+        warn("[HOP] Fallback: серверов без фильтра: " .. #Servers)
+    end
+
+    if #Servers == 0 then
+        warn("[HOP] Совсем нет серверов — пропускаем хоп")
+        hopInProgress = false
+        return
+    end
+
+    local minIdx = math.min(1000, #Servers)
+    local maxIdx = math.min(1500, #Servers)
+    local chosen = Servers[math.random(minIdx, maxIdx)]
+    warn("[HOP] Телепорт на сервер (index " .. tostring(chosen) .. ", всего " .. #Servers .. ")")
+    TeleportService:TeleportToPlaceInstance(PlaceId, chosen, Players.LocalPlayer)
 
     lastHopTime = tick()
     hopInProgress = false
+
+    -- Постпроверка реального пинга после загрузки на сервер
+    task.spawn(function()
+        task.wait(REAL_PING_CHECK_DELAY)
+        local realPing = measureRealPing()
+        if realPing and realPing > MAX_PING then
+            warn("[HOP] Реальный пинг " .. math.floor(realPing) .. " мс > " .. MAX_PING .. " мс — хопаемся снова")
+            if (tick() - lastHopTime > 30) and not hopInProgress then
+                hopToGoodServer()
+            end
+        else
+            warn("[HOP] Реальный пинг: " .. tostring(realPing and math.floor(realPing) or "n/a") .. " мс — ок")
+        end
+    end)
 end
 
 local function hopToGoodServer()
