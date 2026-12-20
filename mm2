@@ -1,9 +1,9 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- FindAndJoin: 15 страниц, playing == 2, случайный выбор (пропуск первых 50)
--- + фильтр по пингу (API ping + постпроверка реального пинга)
+-- FindAndJoin: limit=25, 3 страницы, playing == 2, пропуск первых 30
+-- + экспоненциальный backoff при 429 (750ms -> 1.5s -> 3s -> 6s)
+-- + кэш серверов не сбрасывается при 429
 -- + при неудаче берёт следующий индекс из кэша (1300 -> 1301)
--- + не берёт первые SKIP_FIRST серверов (их видит весь Роблокс)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -74,7 +74,11 @@ local MAX_PING = 150
 local REAL_PING_CHECK_DELAY = 8
 
 -- не берём первые N серверов (их видит весь Роблокс)
-local SKIP_FIRST = 50
+local SKIP_FIRST = 30
+
+-- параметры API
+local API_LIMIT = 25       -- при limit=100 API отдаёт 1 страницу и null курсор
+local API_MAX_PAGES = 3    -- дальше курсор умирает на ~700 серверах
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -197,19 +201,20 @@ queue_on_teleport(string.format(
 print("[Requeue] перезапуск настроен")
 
 -- =====================================================================
--- SERVER HOP (15 страниц, playing == 2, пропуск первых 50, пинг)
+-- SERVER HOP (limit=25, 3 страницы, playing == 2, пропуск первых 30)
 -- =====================================================================
 local cachedServerList = nil
 local cachedIndex = nil
 local lastChosenServerId = nil
 
 local function getPublicServers(maxPages)
-    local pages = maxPages or 15
+    local pages = maxPages or API_MAX_PAGES
     local Servers, Cursor = {}, ""
     local rawCount = 0
+    local backoff = 0.75  -- как в RoLocate: 150ms -> 750ms
 
     for _ = 1, pages do
-        local Url = "https://games.roblox.com/v1/games/"..PlaceId.."/servers/Public?limit=100&sortOrder=Desc"
+        local Url = "https://games.roblox.com/v1/games/"..PlaceId.."/servers/Public?limit="..API_LIMIT.."&sortOrder=Desc"
         if Cursor ~= "" then Url ..= "&cursor="..Cursor end
 
         local ok, r = pcall(request, {Url = Url, Method = "GET"})
@@ -217,26 +222,26 @@ local function getPublicServers(maxPages)
             local code = r and r.StatusCode or "nil"
             warn("[HOP] API fail: " .. tostring(code))
             if code == 429 then
-                warn("[HOP] Rate limited, ждём 20 сек...")
-                task.wait(20)
+                warn("[HOP] Rate limited, ждём " .. backoff .. " сек...")
+                task.wait(backoff)
+                backoff = math.min(backoff * 2, 6)  -- 0.75 -> 1.5 -> 3 -> 6
+                -- не break, повторяем эту же страницу
+                pages = pages + 1
+            else
+                break
             end
-            break
+        else
+            local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
+            if okDec and Data then
+                for _, Srv in ipairs(Data.data or {}) do
+                    rawCount += 1
+                    Servers[#Servers + 1] = Srv
+                end
+                Cursor = Data.nextPageCursor or ""
+            end
+            if Cursor == "" then break end
+            task.wait(0.5)
         end
-
-        local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
-        if not okDec or not Data then
-            warn("[HOP] JSONDecode failed")
-            break
-        end
-
-        for _, Srv in ipairs(Data.data or {}) do
-            rawCount += 1
-            Servers[#Servers + 1] = Srv
-        end
-
-        Cursor = Data.nextPageCursor or ""
-        if Cursor == "" then break end
-        task.wait(0.2)
     end
 
     return Servers, rawCount
@@ -257,7 +262,7 @@ local function measureRealPing()
 end
 
 local function buildSuitableServerList()
-    local rawServers, rawCount = getPublicServers(15)
+    local rawServers, rawCount = getPublicServers(API_MAX_PAGES)
     warn("[HOP] Получено сырых серверов: " .. tostring(rawCount))
 
     local Servers = {}
