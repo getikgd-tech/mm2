@@ -1,8 +1,9 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- FindAndJoin: 15 страниц, playing == 2 (fallback < 4), random 1000..1500
+-- FindAndJoin: 15 страниц, playing == 2, случайный выбор (пропуск первых 50)
 -- + фильтр по пингу (API ping + постпроверка реального пинга)
 -- + при неудаче берёт следующий индекс из кэша (1300 -> 1301)
+-- + не берёт первые SKIP_FIRST серверов (их видит весь Роблокс)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -71,6 +72,9 @@ local MIN_FARM_SPEED = 500
 -- пинг-фильтр
 local MAX_PING = 150
 local REAL_PING_CHECK_DELAY = 8
+
+-- не берём первые N серверов (их видит весь Роблокс)
+local SKIP_FIRST = 50
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -193,7 +197,7 @@ queue_on_teleport(string.format(
 print("[Requeue] перезапуск настроен")
 
 -- =====================================================================
--- SERVER HOP (15 страниц, playing == 2, random 1000..1500, пинг)
+-- SERVER HOP (15 страниц, playing == 2, пропуск первых 50, пинг)
 -- =====================================================================
 local cachedServerList = nil
 local cachedIndex = nil
@@ -205,7 +209,7 @@ local function getPublicServers(maxPages)
     local rawCount = 0
 
     for _ = 1, pages do
-        local Url = "https://games.roblox.com/v1/games/"..PlaceId.."/servers/Public?limit=100&sortOrder=Asc"
+        local Url = "https://games.roblox.com/v1/games/"..PlaceId.."/servers/Public?limit=100&sortOrder=Desc"
         if Cursor ~= "" then Url ..= "&cursor="..Cursor end
 
         local ok, r = pcall(request, {Url = Url, Method = "GET"})
@@ -261,7 +265,7 @@ local function buildSuitableServerList()
     local noPingField = 0
     local skippedPlaying = 0
 
-    -- Основной фильтр: playing == 2
+    -- ТОЛЬКО playing == 2, никаких fallback на < 4
     for _, Srv in ipairs(rawServers) do
         if Srv.playing == 2 and Srv.id ~= game.JobId then
             local ping = Srv.ping
@@ -285,44 +289,19 @@ local function buildSuitableServerList()
         .. " | без поля ping: " .. noPingField
         .. " | отсеяно по playing/JobId: " .. skippedPlaying)
 
-    -- Fallback 1: playing == 2 без фильтра по пингу
+    -- Fallback только: playing == 2 без фильтра по пингу
     if #Servers == 0 then
-        warn("[HOP] Нет серверов с playing == 2 — fallback без фильтра по пингу")
+        warn("[HOP] Нет серверов с playing == 2 и ping <= " .. MAX_PING .. " — fallback playing == 2 без пинга")
         for _, Srv in ipairs(rawServers) do
             if Srv.playing == 2 and Srv.id ~= game.JobId then
                 Servers[#Servers + 1] = Srv.id
             end
         end
-        warn("[HOP] Fallback playing == 2 без фильтра: серверов: " .. #Servers)
+        warn("[HOP] Fallback playing == 2 без пинга: серверов: " .. #Servers)
     end
 
-    -- Fallback 2: playing < 4
     if #Servers == 0 then
-        warn("[HOP] Нет серверов с playing == 2 — fallback на playing < 4")
-        for _, Srv in ipairs(rawServers) do
-            if Srv.playing < 4 and Srv.id ~= game.JobId then
-                local ping = Srv.ping
-                if type(ping) == "number" then
-                    if ping <= MAX_PING then
-                        Servers[#Servers + 1] = Srv.id
-                    end
-                else
-                    Servers[#Servers + 1] = Srv.id
-                end
-            end
-        end
-        warn("[HOP] Fallback playing < 4: серверов: " .. #Servers)
-    end
-
-    -- Fallback 3: playing < 4 без фильтра по пингу
-    if #Servers == 0 then
-        warn("[HOP] Совсем пусто — fallback playing < 4 без фильтра")
-        for _, Srv in ipairs(rawServers) do
-            if Srv.playing < 4 and Srv.id ~= game.JobId then
-                Servers[#Servers + 1] = Srv.id
-            end
-        end
-        warn("[HOP] Fallback playing < 4 без фильтра: серверов: " .. #Servers)
+        warn("[HOP] Серверов с playing == 2 нет вообще — хоп отменён")
     end
 
     return Servers
@@ -334,8 +313,11 @@ local function getNextServer()
         if #cachedServerList == 0 then
             return nil
         end
-        local minIdx = math.min(1000, #cachedServerList)
-        local maxIdx = math.min(1500, #cachedServerList)
+        local minIdx = math.min(SKIP_FIRST + 1, #cachedServerList)
+        local maxIdx = #cachedServerList
+        if minIdx > maxIdx then
+            minIdx = 1
+        end
         cachedIndex = math.random(minIdx, maxIdx)
     else
         cachedIndex = cachedIndex + 1
@@ -346,8 +328,11 @@ local function getNextServer()
             if #cachedServerList == 0 then
                 return nil
             end
-            local minIdx = math.min(1000, #cachedServerList)
-            local maxIdx = math.min(1500, #cachedServerList)
+            local minIdx = math.min(SKIP_FIRST + 1, #cachedServerList)
+            local maxIdx = #cachedServerList
+            if minIdx > maxIdx then
+                minIdx = 1
+            end
             cachedIndex = math.random(minIdx, maxIdx)
         end
     end
