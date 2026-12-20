@@ -1,6 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- FindAndJoin: 15 страниц, playing < 4, случайный выбор 1000..1500
+-- FindAndJoin: 15 страниц, playing == 2 (fallback < 4), random 1000..1500
 -- + фильтр по пингу (API ping + постпроверка реального пинга)
 -- + при неудаче берёт следующий индекс из кэша (1300 -> 1301)
 -- =====================================================================
@@ -193,7 +193,7 @@ queue_on_teleport(string.format(
 print("[Requeue] перезапуск настроен")
 
 -- =====================================================================
--- SERVER HOP (15 страниц, random 1000..min(1500,#), фильтр по пингу)
+-- SERVER HOP (15 страниц, playing == 2, random 1000..1500, пинг)
 -- =====================================================================
 local cachedServerList = nil
 local cachedIndex = nil
@@ -252,7 +252,6 @@ local function measureRealPing()
     return nil
 end
 
--- Собирает список подходящих серверов (id) ОДИН РАЗ
 local function buildSuitableServerList()
     local rawServers, rawCount = getPublicServers(15)
     warn("[HOP] Получено сырых серверов: " .. tostring(rawCount))
@@ -262,8 +261,9 @@ local function buildSuitableServerList()
     local noPingField = 0
     local skippedPlaying = 0
 
+    -- Основной фильтр: playing == 2
     for _, Srv in ipairs(rawServers) do
-        if Srv.playing < 4 and Srv.id ~= game.JobId then
+        if Srv.playing == 2 and Srv.id ~= game.JobId then
             local ping = Srv.ping
             if type(ping) == "number" then
                 if ping <= MAX_PING then
@@ -280,25 +280,54 @@ local function buildSuitableServerList()
         end
     end
 
-    warn("[HOP] Подходящих серверов: " .. #Servers
+    warn("[HOP] Подходящих серверов (playing == 2): " .. #Servers
         .. " | отсеяно по ping > " .. MAX_PING .. ": " .. skippedByPing
         .. " | без поля ping: " .. noPingField
         .. " | отсеяно по playing/JobId: " .. skippedPlaying)
 
+    -- Fallback 1: playing == 2 без фильтра по пингу
     if #Servers == 0 then
-        warn("[HOP] Нет серверов после фильтра по пингу — fallback без фильтра")
+        warn("[HOP] Нет серверов с playing == 2 — fallback без фильтра по пингу")
+        for _, Srv in ipairs(rawServers) do
+            if Srv.playing == 2 and Srv.id ~= game.JobId then
+                Servers[#Servers + 1] = Srv.id
+            end
+        end
+        warn("[HOP] Fallback playing == 2 без фильтра: серверов: " .. #Servers)
+    end
+
+    -- Fallback 2: playing < 4
+    if #Servers == 0 then
+        warn("[HOP] Нет серверов с playing == 2 — fallback на playing < 4")
+        for _, Srv in ipairs(rawServers) do
+            if Srv.playing < 4 and Srv.id ~= game.JobId then
+                local ping = Srv.ping
+                if type(ping) == "number" then
+                    if ping <= MAX_PING then
+                        Servers[#Servers + 1] = Srv.id
+                    end
+                else
+                    Servers[#Servers + 1] = Srv.id
+                end
+            end
+        end
+        warn("[HOP] Fallback playing < 4: серверов: " .. #Servers)
+    end
+
+    -- Fallback 3: playing < 4 без фильтра по пингу
+    if #Servers == 0 then
+        warn("[HOP] Совсем пусто — fallback playing < 4 без фильтра")
         for _, Srv in ipairs(rawServers) do
             if Srv.playing < 4 and Srv.id ~= game.JobId then
                 Servers[#Servers + 1] = Srv.id
             end
         end
-        warn("[HOP] Fallback: серверов без фильтра: " .. #Servers)
+        warn("[HOP] Fallback playing < 4 без фильтра: серверов: " .. #Servers)
     end
 
     return Servers
 end
 
--- Берёт следующий сервер из кэша (или создаёт кэш и берёт случайный)
 local function getNextServer()
     if not cachedServerList or #cachedServerList == 0 then
         cachedServerList = buildSuitableServerList()
