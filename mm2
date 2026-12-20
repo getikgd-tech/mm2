@@ -1,7 +1,10 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Флинг: пока мёрдер жив, позиция < 1000 от старта, и GetMurderer() ~= nil
--- Антифлинг отключается на время флинга
+-- Server hop:
+--   1) игроков <= 1      -> сразу
+--   2) скорость < 500    -> только после 5 минут
+--   3) игроков > 6       -> сразу
+-- Флинг: SkidFling (0/0 FallenPartsDestroyHeight, антифлинг off)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -37,6 +40,7 @@ local pr = true
 local allcoin = 0
 local coinformat = nil
 local alltimestart = tick()
+local scriptStartTime = tick()
 local vkl = false
 local ingame = nil
 local canfarm = true
@@ -65,6 +69,9 @@ local lastHopTime = 0
 local visitedServers = {}
 local hopInProgress = false
 local antiflingDisabledForFling = false
+
+local NO_HOP_AFTER_START = 300   -- 5 минут для условия по скорости
+local MIN_SPEED_THRESHOLD = 500  -- порог скорости
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -224,6 +231,7 @@ local function FindAndJoin()
             end
 
             for _, Srv in ipairs(Data.data or {}) do
+                -- Цель: после входа суммарно 3 игрока => до входа playing == 2
                 if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
                     batchServers[#batchServers + 1] = Srv.id
                 end
@@ -297,7 +305,10 @@ pcall(function()
 end)
 
 -- =====================================================================
--- ПОСТОЯННАЯ ПРОВЕРКА: суммарно со мной ровно 3 игрока
+-- ПРОВЕРКА ИГРОКОВ И СКОРОСТИ -> SERVER HOP
+-- 1) total <= 1   -> сразу
+-- 2) speed < 500  -> только после 5 минут
+-- 3) total > 6    -> сразу
 -- =====================================================================
 task.spawn(function()
     repeat task.wait() until game:IsLoaded()
@@ -309,9 +320,32 @@ task.spawn(function()
             if p ~= LocalPlayer then others += 1 end
         end
         local total = others + 1
+        local elapsed = tick() - scriptStartTime
 
-        if total ~= 3 and (tick() - lastHopTime > 30) and not hopInProgress then
-            warn("[HOP] Проверка: всего игроков " .. total .. " (нужно ровно 3) — хопаемся")
+        local needHop = false
+        local reason = ""
+
+        if total <= 1 then
+            needHop = true
+            reason = "игроков <= 1 (сразу)"
+        elseif total > 6 then
+            needHop = true
+            reason = "игроков > 6 (сразу)"
+        elseif elapsed > NO_HOP_AFTER_START then
+            -- условие по скорости только после 5 минут
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if root then
+                local speed = root.Velocity.Magnitude
+                if speed < MIN_SPEED_THRESHOLD then
+                    needHop = true
+                    reason = "скорость " .. tostring(math.floor(speed)) .. " < 500 (после 5 мин)"
+                end
+            end
+        end
+
+        if needHop and (tick() - lastHopTime > 30) and not hopInProgress then
+            warn("[HOP] Хопаемся: " .. reason .. " (всего игроков: " .. total .. ")")
             hopToGoodServer()
         end
 
@@ -435,7 +469,8 @@ task.spawn(function()
 end)
 
 -- =====================================================================
--- FLING (SkidFling) — пока мёрдер жив, < 1000 от старта, GetMurderer() ~= nil
+-- FLING (SkidFling, с FallenPartsDestroyHeight = 0/0)
+-- Условия: мёрдер жив, < 1000 от старта, GetMurderer() ~= nil
 -- =====================================================================
 _G.FPDH = workspace.FallenPartsDestroyHeight
 
