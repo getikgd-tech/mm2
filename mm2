@@ -1,7 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Server hop: сбор с 5-й страницы, Asc, случайный выбор
--- Флинг: Touch Fling (Velocity * 10000 + movel)
+-- Флинг: BodyAngularVelocity (fling из IY) + телепорт к мёрдеру
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -34,10 +33,13 @@ local map = nil
 local hackhere = false
 local hackhereon = false
 local pr = true
+
 local allcoin = 0
-local coinformat = nil
+local startcoin = 0
 local alltimestart = tick()
 local scriptStartTime = tick()
+
+local coinformat = nil
 local vkl = false
 local ingame = nil
 local canfarm = true
@@ -45,12 +47,6 @@ local needkill = false
 local Character = nil
 local RootPart = nil
 local antiflingstart = false
-local TCharacter = nil
-local THumanoid = nil
-local TRootPart = nil
-local OldPosLocalPlayer = nil
-local OldPosTargetPlayer = nil
-local OldCFrameLocalPlayer = nil
 
 local hackers = {}
 local bots = {}
@@ -68,7 +64,7 @@ local hopInProgress = false
 local antiflingDisabledForFling = false
 
 local NO_HOP_AFTER_START = 300
-local MIN_SPEED_THRESHOLD = 500
+local MIN_FARM_SPEED = 500
 
 -- анти-AFK
 LocalPlayer.Idled:Connect(function()
@@ -160,7 +156,29 @@ local function register_client()
 end
 
 -- =====================================================================
--- SERVER HOP: сбор с 5-й страницы, Asc, случайный выбор
+-- ПОДСЧЁТ МОНЕТ
+-- =====================================================================
+local function coinsave(coinnumber)
+    if startcoin ~= coinnumber then
+        if startcoin == 50 and coinnumber ~= 50 then
+            startcoin = 0
+            allcoin += coinnumber - startcoin
+            startcoin = coinnumber
+        else
+            if coinnumber - startcoin > 0 then
+                allcoin += coinnumber - startcoin
+                startcoin = coinnumber
+            else
+                startcoin = 0
+                allcoin += coinnumber - startcoin
+                startcoin = coinnumber
+            end
+        end
+    end
+end
+
+-- =====================================================================
+-- SERVER HOP
 -- =====================================================================
 local function shuffle(t)
     for i = #t, 2, -1 do
@@ -221,10 +239,11 @@ local function FindAndJoin()
             break
         end
 
-        -- Сбор только начиная с 5-й страницы
         if totalPages >= MIN_PAGE then
             for _, Srv in ipairs(Data.data or {}) do
-                if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
+                if Srv.playing >= 1 and Srv.playing <= 4
+                   and Srv.id ~= game.JobId
+                   and not visitedServers[Srv.id] then
                     Servers[#Servers + 1] = Srv.id
                 end
             end
@@ -241,7 +260,7 @@ local function FindAndJoin()
         task.wait(0.2)
     end
 
-    warn("[HOP] Итого найдено серверов (playing == 2): " .. #Servers ..
+    warn("[HOP] Итого найдено серверов (playing 1-4): " .. #Servers ..
          " (всего страниц: " .. totalPages .. ", сбор с " .. MIN_PAGE .. ")")
 
     if #Servers > 0 then
@@ -289,7 +308,7 @@ pcall(function()
 end)
 
 -- =====================================================================
--- ПРОВЕРКА ИГРОКОВ / СКОРОСТИ -> SERVER HOP
+-- ПРОВЕРКА ХОПА
 -- =====================================================================
 task.spawn(function()
     repeat task.wait() until game:IsLoaded()
@@ -313,14 +332,11 @@ task.spawn(function()
             needHop = true
             reason = "игроков > 6 (сразу)"
         elseif elapsed > NO_HOP_AFTER_START then
-            local char = LocalPlayer.Character
-            local root = char and char:FindFirstChild("HumanoidRootPart")
-            if root then
-                local speed = root.Velocity.Magnitude
-                if speed < MIN_SPEED_THRESHOLD then
-                    needHop = true
-                    reason = "скорость " .. tostring(math.floor(speed)) .. " < 500 (после 5 мин)"
-                end
+            local finaltime = math.max(1, tick() - alltimestart)
+            local farmSpeed = allcoin / finaltime
+            if farmSpeed < MIN_FARM_SPEED then
+                needHop = true
+                reason = "скорость фарма " .. tostring(math.floor(farmSpeed)) .. " < 500 (после 5 мин)"
             end
         end
 
@@ -407,7 +423,7 @@ local function noclipfarm()
 end
 
 -- =====================================================================
--- MURDERER (изначальная логика)
+-- MURDERER
 -- =====================================================================
 local function GetMurderer()
     local ok, result = pcall(function()
@@ -449,10 +465,30 @@ task.spawn(function()
 end)
 
 -- =====================================================================
--- FLING (Touch Fling: Velocity * 10000 + movel)
+-- FLING (BodyAngularVelocity, как в IY `fling`) + телепорт к мёрдеру
 -- =====================================================================
-local touchFlingRunning = false
-local touchFlingThread = nil
+local flinging = false
+local flingDied = nil
+
+local function stop_fling()
+    flinging = false
+    if flingDied then
+        flingDied:Disconnect()
+        flingDied = nil
+    end
+    task.wait(0.1)
+    local speakerChar = LocalPlayer.Character
+    if not speakerChar then return end
+    for _, v in next, speakerChar:GetDescendants() do
+        if v:IsA("BasePart") then
+            v.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0.3, 0.5)
+            v.Massless = false
+            v.Velocity = Vector3.zero
+        elseif v:IsA("BodyAngularVelocity") then
+            v:Destroy()
+        end
+    end
+end
 
 function flingstart(MurderNick)
     local TargetPlayer = Players:FindFirstChild(MurderNick)
@@ -466,58 +502,78 @@ function flingstart(MurderNick)
 
     local trp = TargetPlayer.Character:FindFirstChild("HumanoidRootPart")
     if not trp then return end
-
     local startTargetPos = trp.Position
 
     antiflingDisabledForFling = true
-    touchFlingRunning = true
 
-    local movel = 0.1
-    local lp = Players.LocalPlayer
+    -- CustomPhysicalProperties для всех частей
+    for _, child in next, LocalPlayer.Character:GetDescendants() do
+        if child:IsA("BasePart") then
+            child.CustomPhysicalProperties = PhysicalProperties.new(100, 0.3, 0.5)
+        end
+    end
 
-    local function loop()
-        while touchFlingRunning do
-            RunService.Heartbeat:Wait()
+    local bambam = Instance.new("BodyAngularVelocity")
+    bambam.Name = tostring(math.random(1, 999999))
+    bambam.Parent = LocalPlayer.Character.HumanoidRootPart
+    bambam.AngularVelocity = Vector3.new(0, 99999, 0)
+    bambam.MaxTorque = Vector3.new(0, math.huge, 0)
+    bambam.P = math.huge
 
+    for i, v in next, LocalPlayer.Character:GetChildren() do
+        if v:IsA("BasePart") then
+            v.Massless = true
+            v.Velocity = Vector3.zero
+        end
+    end
+
+    flinging = true
+
+    local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        flingDied = humanoid.Died:Connect(function()
+            stop_fling()
+        end)
+    end
+
+    -- Цикл флинга (как в IY) + телепорт к мёрдеру каждый кадр
+    task.spawn(function()
+        while flinging do
+            -- проверка мёрдера
             local th = TargetPlayer.Character and TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
             if not th or th.Health <= 0 then
                 warn("[FLING] Мёрдер умер — стоп")
-                touchFlingRunning = false
+                stop_fling()
                 break
             end
             local tr = th.RootPart
             if not tr then
-                touchFlingRunning = false
+                stop_fling()
                 break
             end
             if (tr.Position - startTargetPos).Magnitude > 1000 then
                 warn("[FLING] Мёрдер отлетел > 1000 — стоп")
-                touchFlingRunning = false
+                stop_fling()
                 break
             end
             if GetMurderer() == nil then
                 warn("[FLING] GetMurderer() == nil — стоп")
-                touchFlingRunning = false
+                stop_fling()
                 break
             end
 
-            local c = lp.Character
-            local hrp = c and c:FindFirstChild("HumanoidRootPart")
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if hrp then
-                local vel = hrp.Velocity
-                hrp.Velocity = vel * 10000 + Vector3.new(0, 10000, 0)
-                RunService.RenderStepped:Wait()
-                hrp.Velocity = vel
-                RunService.Stepped:Wait()
-                hrp.Velocity = vel + Vector3.new(0, movel, 0)
-                movel = -movel
+                hrp.CFrame = CFrame.new(tr.Position)
             end
+
+            bambam.AngularVelocity = Vector3.new(0, 99999, 0)
+            task.wait(.2)
+            bambam.AngularVelocity = Vector3.new(0, 0, 0)
+            task.wait(.1)
         end
         antiflingDisabledForFling = false
-    end
-
-    touchFlingThread = coroutine.create(loop)
-    coroutine.resume(touchFlingThread)
+    end)
 end
 
 function fllingmurder()
@@ -555,7 +611,7 @@ task.spawn(function()
                 end
             end
             if alive then
-                warn("[FLING] Ты мёртв, мёрдер жив — запускаю Touch Fling")
+                warn("[FLING] Ты мёртв, мёрдер жив — запускаю BodyAngularVelocity fling")
                 lastFlingTime = fllingmurder()
             else
                 warn("[FLING] Ты мёртв, но мёрдер мёртв/вышел — пропуск")
@@ -810,6 +866,23 @@ task.spawn(function()
     end
 end)
 
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        getcoinbag()
+        if coinformat ~= nil then
+            if coinformat:FindFirstChild("CurrencyFrame")
+               and coinformat.CurrencyFrame:FindFirstChild("Icon")
+               and coinformat.CurrencyFrame.Icon:FindFirstChild("Coins") then
+                local coininround = tonumber(coinformat.CurrencyFrame.Icon.Coins.Text)
+                if coininround then
+                    coinsave(coininround)
+                end
+            end
+        end
+    end
+end)
+
 -- =====================================================================
 -- COMMANDS
 -- =====================================================================
@@ -822,7 +895,7 @@ handle_command = function(cmd)
         needflingmur = true
     elseif cmd == "fling_off" then
         needflingmur = false
-        touchFlingRunning = false
+        stop_fling()
     elseif cmd == "kill_on" then
         needkill = true
     elseif cmd == "kill_off" then
