@@ -1,8 +1,6 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Хоп: <=1 сразу; >6 сразу; скорость фарма <500 после 5 мин
--- FindAndJoin: 10 стр, playing<4, Servers[min(1000,#)]
--- Requeue: один раз при старте (queue_on_teleport)
+-- FindAndJoin: 15 страниц, playing < 4, случайный выбор 1000..1500
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -179,7 +177,7 @@ local function coinsave(coinnumber)
 end
 
 -- =====================================================================
--- REQUEUE (один раз при старте, как в проверенном)
+-- REQUEUE (один раз при старте)
 -- =====================================================================
 queue_on_teleport(string.format(
     'loadstring(game:HttpGet(%q))()',
@@ -188,7 +186,7 @@ queue_on_teleport(string.format(
 print("[Requeue] перезапуск настроен")
 
 -- =====================================================================
--- SERVER HOP (точная логика из проверенного)
+-- SERVER HOP (15 страниц, random 1000..min(1500,#))
 -- =====================================================================
 local function FindAndJoin()
     if hopInProgress then return end
@@ -196,7 +194,7 @@ local function FindAndJoin()
 
     local Servers, Cursor = {}, ""
 
-    for _ = 1, 10 do
+    for _ = 1, 15 do
         local Url = "https://games.roblox.com/v1/games/"..PlaceId.."/servers/Public?limit=100&sortOrder=Asc"
         if Cursor ~= "" then Url ..= "&cursor="..Cursor end
 
@@ -231,7 +229,11 @@ local function FindAndJoin()
     warn("[HOP] Найдено серверов (playing < 4): " .. #Servers)
 
     if #Servers > 0 then
-        TeleportService:TeleportToPlaceInstance(PlaceId, Servers[math.min(1000, #Servers)], Players.LocalPlayer)
+        local minIdx = math.min(1000, #Servers)
+        local maxIdx = math.min(1500, #Servers)
+        local chosen = Servers[math.random(minIdx, maxIdx)]
+        warn("[HOP] Телепорт на сервер (index " .. tostring(chosen) .. ")")
+        TeleportService:TeleportToPlaceInstance(PlaceId, chosen, Players.LocalPlayer)
     else
         warn("[HOP] Список пуст — случайный телепорт")
         TeleportService:Teleport(PlaceId, Players.LocalPlayer)
@@ -422,7 +424,7 @@ task.spawn(function()
 end)
 
 -- =====================================================================
--- FLING (Touch Fling / walkfling) + телепорт к мёрдеру каждый кадр
+-- FLING (Touch Fling) + телепорт к мёрдеру каждый кадр
 -- =====================================================================
 local touchFlingRunning = false
 local touchFlingThread = nil
@@ -477,7 +479,6 @@ function flingstart(MurderNick)
             local c = lp.Character
             local hrp = c and c:FindFirstChild("HumanoidRootPart")
             if hrp then
-                -- ТЕЛЕПОРТ К МЁРДЕРУ КАЖДЫЙ КАДР
                 hrp.CFrame = CFrame.new(tr.Position)
 
                 local vel = hrp.Velocity
