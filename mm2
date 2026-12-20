@@ -1,9 +1,7 @@
 -- =====================================================================
 -- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- Флинг: ТОЧНО логика Touch Fling (Velocity * 10000 + movel)
--- Условие: после смерти, мёрдер жив, <1000 от старта, GetMurderer ~= nil
--- Антифлинг отключается на время флинга
--- Server hop: <=1 сразу; >6 сразу; speed<500 после 5 мин
+-- Server hop: сбор с 5-й страницы, Asc, случайный выбор
+-- Флинг: Touch Fling (Velocity * 10000 + movel)
 -- =====================================================================
 local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -162,7 +160,7 @@ local function register_client()
 end
 
 -- =====================================================================
--- SERVER HOP
+-- SERVER HOP: сбор с 5-й страницы, Asc, случайный выбор
 -- =====================================================================
 local function shuffle(t)
     for i = #t, 2, -1 do
@@ -196,67 +194,55 @@ local function FindAndJoin()
 
     local Servers = {}
     local Cursor = ""
-    local BATCH_SIZE = 10
-    local MAX_TOTAL_PAGES = 50
+    local MIN_PAGE = 5
+    local MAX_TOTAL_PAGES = 60
     local totalPages = 0
 
     while totalPages < MAX_TOTAL_PAGES do
-        local batchServers = {}
-        local batchPages = 0
+        totalPages += 1
 
-        for _ = 1, BATCH_SIZE do
-            if totalPages >= MAX_TOTAL_PAGES then break end
-            totalPages += 1
-            batchPages += 1
+        local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
+        if Cursor ~= "" then Url ..= "&cursor=" .. Cursor end
 
-            local Url = "https://games.roblox.com/v1/games/" .. PlaceId .. "/servers/Public?limit=100&sortOrder=Asc"
-            if Cursor ~= "" then Url ..= "&cursor=" .. Cursor end
-
-            local ok, r = pcall(request, {Url = Url, Method = "GET"})
-            if not (ok and r and r.StatusCode == 200) then
-                local code = r and r.StatusCode or "nil"
-                warn("[HOP] API fail: " .. tostring(code) .. " (стр. " .. totalPages .. ")")
-                if code == 429 then
-                    warn("[HOP] Rate limited, ждём 20 сек...")
-                    task.wait(20)
-                end
-                break
-            end
-
-            local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
-            if not okDec or not Data then
-                warn("[HOP] JSONDecode failed (стр. " .. totalPages .. ")")
-                break
-            end
-
-            for _, Srv in ipairs(Data.data or {}) do
-                if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
-                    batchServers[#batchServers + 1] = Srv.id
-                end
-            end
-
-            Cursor = Data.nextPageCursor or ""
-            if Cursor == "" then
-                warn("[HOP] Курсор кончился на странице " .. totalPages)
-                break
-            end
-            task.wait(0.2)
-        end
-
-        warn("[HOP] Партия " .. math.ceil(totalPages / BATCH_SIZE) ..
-             ": страниц " .. batchPages .. ", найдено серверов: " .. #batchServers)
-
-        if #batchServers > 0 then
-            for _, id in ipairs(batchServers) do
-                Servers[#Servers + 1] = id
+        local ok, r = pcall(request, {Url = Url, Method = "GET"})
+        if not (ok and r and r.StatusCode == 200) then
+            local code = r and r.StatusCode or "nil"
+            warn("[HOP] API fail: " .. tostring(code) .. " (стр. " .. totalPages .. ")")
+            if code == 429 then
+                warn("[HOP] Rate limited, ждём 20 сек...")
+                task.wait(20)
             end
             break
         end
 
-        if Cursor == "" then break end
+        local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
+        if not okDec or not Data then
+            warn("[HOP] JSONDecode failed (стр. " .. totalPages .. ")")
+            break
+        end
+
+        -- Сбор только начиная с 5-й страницы
+        if totalPages >= MIN_PAGE then
+            for _, Srv in ipairs(Data.data or {}) do
+                if Srv.playing == 2 and Srv.id ~= game.JobId and not visitedServers[Srv.id] then
+                    Servers[#Servers + 1] = Srv.id
+                end
+            end
+            if #Servers > 0 then
+                break
+            end
+        end
+
+        Cursor = Data.nextPageCursor or ""
+        if Cursor == "" then
+            warn("[HOP] Курсор кончился на странице " .. totalPages)
+            break
+        end
+        task.wait(0.2)
     end
 
-    warn("[HOP] Итого найдено серверов (playing == 2): " .. #Servers .. " (всего страниц: " .. totalPages .. ")")
+    warn("[HOP] Итого найдено серверов (playing == 2): " .. #Servers ..
+         " (всего страниц: " .. totalPages .. ", сбор с " .. MIN_PAGE .. ")")
 
     if #Servers > 0 then
         shuffle(Servers)
@@ -463,7 +449,7 @@ task.spawn(function()
 end)
 
 -- =====================================================================
--- FLING (ТОЧНО логика Touch Fling)
+-- FLING (Touch Fling: Velocity * 10000 + movel)
 -- =====================================================================
 local touchFlingRunning = false
 local touchFlingThread = nil
@@ -493,14 +479,12 @@ function flingstart(MurderNick)
         while touchFlingRunning do
             RunService.Heartbeat:Wait()
 
-            -- 1) мёрдер жив?
             local th = TargetPlayer.Character and TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
             if not th or th.Health <= 0 then
                 warn("[FLING] Мёрдер умер — стоп")
                 touchFlingRunning = false
                 break
             end
-            -- 2) отлетел > 1000?
             local tr = th.RootPart
             if not tr then
                 touchFlingRunning = false
@@ -511,7 +495,6 @@ function flingstart(MurderNick)
                 touchFlingRunning = false
                 break
             end
-            -- 3) раунд закончился?
             if GetMurderer() == nil then
                 warn("[FLING] GetMurderer() == nil — стоп")
                 touchFlingRunning = false
@@ -555,7 +538,6 @@ function fllingmurder()
     return tick()
 end
 
--- Флинг после смерти и если мёрдер жив
 task.spawn(function()
     local lastFlingTime = 0
     while true do
