@@ -1,6 +1,7 @@
 --[[
-  MM2 Winter Farm / Control  v2.0.0
+  MM2 Winter Farm / Control  v2.1.0
   Client-side Luau script for Xeno / Solara (Roblox).
+
   Что изменено по сравнению с исходным mm2:
   * Fling переписан по открытому Infinite Yield (EdgeIY/infiniteyield, команды fling/unfling):
     BodyAngularVelocity 99999 + импульс 0.2/0.1 с, Massless, CustomPhysicalProperties(100, .3, .5).
@@ -11,13 +12,21 @@
     случайный выбор из лучших, а не фиксированный пропуск 30 серверов.
   * Починены Antifling, Kill, Avoid Hacks, счёт монет, зависание hasGamepass, утечки циклов.
   * Добавлен Auto-Hop (управляется с сервера: autohop_on / autohop_off).
+
   Источник идеи флинга (MIT): https://github.com/EdgeIY/infiniteyield/blob/master/source
   Публичный endpoint серверов: games.roblox.com (неофициальный, может измениться).
 --]]
-local VERSION = "2.0.0"
-if type(_G.__MM2_WINTER_STOP) == "function" then
-    pcall(_G.__MM2_WINTER_STOP)
+
+local VERSION = "2.1.0"
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+local INSTANCE_ID = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
+-- Single-instance guard: stop any previous copy before installing this one.
+local previousStop = rawget(ENV, "__MM2_WINTER_STOP")
+if type(previousStop) ~= "function" then
+    previousStop = rawget(_G, "__MM2_WINTER_STOP")
 end
+if type(previousStop) == "function" then pcall(previousStop) end
+
 local CONFIG = {
     BaseUrl = "http://127.0.0.1:5000",
     -- The updated control panel serves /mm2.lua locally. GitHub raw remains a
@@ -25,10 +34,12 @@ local CONFIG = {
     ScriptUrl = "http://127.0.0.1:5000/mm2.lua",
     FallbackScriptUrl = "https://raw.githubusercontent.com/getikgd-tech/mm2/refs/heads/main/mm2",
     ExpectedPlaceId = 142823291,
+
     PollInterval = 1.0,
     DataPollInterval = 0.25,
     TweenSpeed = 20,
     HopSpeed = 20,
+
     -- population for hop
     TargetPlayers = 2,
     FallbackPlayerCounts = { 1 },
@@ -44,12 +55,14 @@ local CONFIG = {
     AutoHopSlowAfter = 180,
     HopWatchdog = 14,
     HopRetries = 3,
+
     -- Fling: сохраняем исходную логику — флинговать убийцу, когда игрок мёртв.
     -- false = пытаться флинговать и живого убийцу (осторожно, заметно).
     FlingOnlyWhenDead = true,
     FlingRetryCooldown = 8,
     FlingStopDistance = 1500,
 }
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
@@ -61,6 +74,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 local VirtualUser = game:GetService("VirtualUser")
 local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
+
 local State = {
     farm = false,
     fling = false,
@@ -68,6 +82,7 @@ local State = {
     antifling = false,
     avoidhacks = false,
     autohop = false,
+
     alive = false,
     inRound = false,
     canFarm = true,
@@ -99,6 +114,7 @@ local active = true
 local httpWarned = false
 local httpFailures = 0
 local pollRunning = true
+
 local function log(fmt, ...)
     if select("#", ...) > 0 then
         print("[MM2] " .. string.format(fmt, ...))
@@ -106,6 +122,7 @@ local function log(fmt, ...)
         print("[MM2] " .. tostring(fmt))
     end
 end
+
 local function warnOnly(fmt, ...)
     if select("#", ...) > 0 then
         warn("[MM2] " .. string.format(fmt, ...))
@@ -113,6 +130,7 @@ local function warnOnly(fmt, ...)
         warn("[MM2] " .. tostring(fmt))
     end
 end
+
 local function getRoot(character)
     if not character then return nil end
     local ok, root = pcall(function()
@@ -121,15 +139,18 @@ local function getRoot(character)
     if ok and root and root:IsA("BasePart") then return root end
     return nil
 end
+
 local function getHumanoid(character)
     if not character then return nil end
     local ok, hum = pcall(function() return character:FindFirstChildOfClass("Humanoid") end)
     if ok and hum and hum:IsA("Humanoid") and hum.Health > 0 then return hum end
     return nil
 end
+
 local function ownCharacter()
     return LocalPlayer.Character
 end
+
 -- =====================================================================
 -- HTTP
 -- =====================================================================
@@ -141,12 +162,14 @@ local function headerValue(headers, wanted)
     end
     return nil
 end
+
 local function httpRequest(method, url, body, headers)
     local hdrs = { ["Accept"] = "application/json" }
     if headers then
         for k, v in pairs(headers) do hdrs[k] = v end
     end
     if body then hdrs["Content-Type"] = "application/json" end
+
     -- request() gives status codes; Xeno and Solara both expose it.
     if type(request) == "function" then
         local ok, res = pcall(request, { Url = url, Method = method, Headers = hdrs, Body = body })
@@ -157,6 +180,7 @@ local function httpRequest(method, url, body, headers)
             return status, tostring(respBody), respHeaders
         end
     end
+
     -- Fallback for executors without request().
     local ok, res = pcall(function()
         return HttpService:RequestAsync({ Url = url, Method = method, Headers = hdrs, Body = body })
@@ -175,11 +199,13 @@ local function httpRequest(method, url, body, headers)
     end
     return 0, tostring(res), {}
 end
+
 local function decodeJson(text)
     local ok, data = pcall(function() return HttpService:JSONDecode(text) end)
     if ok then return data end
     return nil
 end
+
 local function postLocal(path, payload)
     local status, body = httpRequest("POST", CONFIG.BaseUrl .. path, HttpService:JSONEncode(payload))
     if status >= 200 and status < 300 then
@@ -187,6 +213,7 @@ local function postLocal(path, payload)
     end
     return nil
 end
+
 -- Requeue only after a successful teleport; harmless to repeat.
 if type(queue_on_teleport) == "function" then
     local requeueCode = string.format([[
@@ -208,6 +235,7 @@ if type(queue_on_teleport) == "function" then
 else
     warnOnly("queue_on_teleport отсутствует — после телепорта придётся запустить скрипт вручную")
 end
+
 -- =====================================================================
 -- COINS / ROUND STATE
 -- =====================================================================
@@ -226,6 +254,7 @@ local function findCoinFrame()
     end
     return nil
 end
+
 local function hudCoins()
     local bag = State.coinFrame
     if not bag or not bag.Visible then bag = findCoinFrame() end
@@ -236,6 +265,7 @@ local function hudCoins()
     if ok then return tonumber(text) end
     return nil
 end
+
 local function observeCoins(n)
     if not n then return end
     local prev = State.lastHudCoins
@@ -252,19 +282,22 @@ local function observeCoins(n)
     end
     State.lastHudCoins = n
 end
+
 local function resetRoundVars()
     State.map = nil
     State.canFarm = true
 end
+
+local farmHudToken = 0
 local function setFarm(action)
     if action and not State.farm then
         State.farm = true
         State.canFarm = true
         State.farmStartedAt = os.clock()
-        local token = (setFarm.token or 0) + 1
-        setFarm.token = token
+        farmHudToken = farmHudToken + 1
+        local token = farmHudToken
         task.spawn(function()
-            while active and State.farm and setFarm.token == token do
+            while active and State.farm and farmHudToken == token do
                 pcall(function()
                     local n = hudCoins()
                     if n then observeCoins(n) end
@@ -276,6 +309,7 @@ local function setFarm(action)
         State.farm = false
     end
 end
+
 local function updateGameState()
     local ok, data = pcall(function()
         return ReplicatedStorage.Remotes.Gameplay.GetCurrentPlayerData:InvokeServer()
@@ -298,6 +332,7 @@ local function updateGameState()
     if not prevInRound and State.inRound then resetRoundVars() end
     if not prevAlive and State.alive then resetRoundVars() end
 end
+
 local function updateGamepass()
     local owns = false
     local okEvent, ev = pcall(function()
@@ -319,6 +354,7 @@ local function updateGamepass()
     end
     State.elite = owns
 end
+
 -- =====================================================================
 -- FARM NAVIGATION
 -- =====================================================================
@@ -335,11 +371,13 @@ local function refreshMap()
     State.map = ok and found or nil
     return State.map
 end
+
 local function canFlyToCoin(coin)
     if not coin or not coin.Parent or not coin:IsA("BasePart") then return false end
     if coin.Name == "HumanoidRootPart" then return false end
     return coin:FindFirstChild("TouchInterest") ~= nil
 end
+
 local function findCoin(mode, root)
     local map = State.map
     if not map or not root then return nil end
@@ -360,6 +398,7 @@ local function findCoin(mode, root)
     end
     return best
 end
+
 local function flyTo(position, speed)
     local char = ownCharacter()
     local root = getRoot(char)
@@ -374,6 +413,7 @@ local function flyTo(position, speed)
     tween:Play()
     return tween, distance / speed
 end
+
 local function farmNoClip(enabled)
     if Fling and Fling.active then return end
     local char = ownCharacter()
@@ -384,6 +424,7 @@ local function farmNoClip(enabled)
         end
     end
 end
+
 local function roundCoinsDone()
     local bag = State.coinFrame or findCoinFrame()
     if not bag or not bag.Visible then return false end
@@ -391,6 +432,7 @@ local function roundCoinsDone()
     local target = State.elite and 50 or 40
     return coins ~= nil and coins >= target
 end
+
 -- =====================================================================
 -- ROLES
 -- =====================================================================
@@ -412,6 +454,7 @@ local function scanForMurdererByTools()
     end
     return nil
 end
+
 local function scanRoles()
     local ok, roles = pcall(function()
         return ReplicatedStorage:FindFirstChild("GetPlayerData", true):InvokeServer()
@@ -436,6 +479,7 @@ local function scanRoles()
     end
     return scanForMurdererByTools()
 end
+
 local function getMurderer()
     local now = os.clock()
     if now - Roles.at < 0.5 then return Roles.murderer end
@@ -444,12 +488,15 @@ local function getMurderer()
     Roles.murderer = ok and name or nil
     return Roles.murderer
 end
+
 local alivePlayerRoot
+
 local function aliveMurderer()
     local name = getMurderer()
     if not name then return nil, nil end
     return alivePlayerRoot(name)
 end
+
 alivePlayerRoot = function(name)
     if type(name) ~= "string" or name == "" then return nil, nil end
     local p = Players:FindFirstChild(name)
@@ -461,10 +508,12 @@ alivePlayerRoot = function(name)
     if hum and root then return p, root end
     return nil, nil
 end
+
 -- =====================================================================
 -- FLING (Infinite Yield method + target homing)
 -- =====================================================================
 local stopFling
+
 local function restoreFling(reason)
     Fling.active = false
     Fling.token = Fling.token + 1
@@ -504,12 +553,14 @@ local function restoreFling(reason)
         log("Fling остановлен: %s", reason)
     end
 end
+
 local function beginFling(targetName, targetRoot)
     if not active or not State.fling then return false end
     local char = ownCharacter()
     local root = getRoot(char)
     if not char or not root or not targetRoot then return false end
     if Fling.active then stopFling("retarget") end
+
     Fling.token = Fling.token + 1
     local token = Fling.token
     Fling.active = true
@@ -520,6 +571,7 @@ local function beginFling(targetName, targetRoot)
     Fling.lastStartedAt = Fling.startedAt
     Fling.status = "flinging " .. tostring(targetName)
     Fling.saved = {}
+
     -- Based on EdgeIY/infiniteyield: fling command (MIT).
     for _, d in ipairs(char:GetDescendants()) do
         if d:IsA("BasePart") then
@@ -536,6 +588,7 @@ local function beginFling(targetName, targetRoot)
             Fling.saved[#Fling.saved + 1] = s
         end
     end
+
     local ok, bav = pcall(function()
         local b = Instance.new("BodyAngularVelocity")
         b.Name = "MM2WinterFling"
@@ -551,6 +604,7 @@ local function beginFling(targetName, targetRoot)
         return false
     end
     Fling.angular = bav
+
     -- IY-style pulse: 0.2 s spin, 0.1 s pause.
     task.spawn(function()
         while Fling.active and Fling.token == token do
@@ -563,6 +617,7 @@ local function beginFling(targetName, targetRoot)
             task.wait(0.1)
         end
     end)
+
     Fling.connection = RunService.Heartbeat:Connect(function()
         if not Fling.active or Fling.token ~= token then return end
         -- Do not invoke role remotes from Heartbeat: just validate the cached target.
@@ -589,11 +644,13 @@ local function beginFling(targetName, targetRoot)
     log("Fling запущен на %s (IY BodyAngularVelocity)", tostring(targetName))
     return true
 end
+
 stopFling = function(reason)
     if Fling.active or #Fling.saved > 0 or Fling.angular or Fling.connection then
         restoreFling(reason or "toggle")
     end
 end
+
 local function flingLoop()
     local lastTry = 0
     while active do
@@ -626,6 +683,7 @@ local function flingLoop()
         end
     end
 end
+
 -- =====================================================================
 -- ANTI-FLING / ANTI-FOLLOW / FARM LOOP
 -- =====================================================================
@@ -643,6 +701,7 @@ local function applyAntifling()
         end
     end
 end
+
 local function setAntifling(enabled)
     State.antifling = enabled
     if enabled then
@@ -656,6 +715,7 @@ local function setAntifling(enabled)
         end
     end
 end
+
 local Watch = { nearSince = {}, lastFlag = 0 }
 local function watchFarmFollowers()
     if not (State.farm and State.avoidhacks and State.alive and State.inRound) then
@@ -683,6 +743,7 @@ local function watchFarmFollowers()
         end
     end
 end
+
 local function farmRoundTick()
     if not (active and State.farm) then return end
     if not (State.inRound and State.alive and State.canFarm) then
@@ -707,6 +768,7 @@ local function farmRoundTick()
         task.wait(0.15)
         return
     end
+
     farmNoClip(true)
     local hud = State.coinFrame or findCoinFrame()
     if hud and roundCoinsDone() then
@@ -714,6 +776,7 @@ local function farmRoundTick()
         farmNoClip(false)
         return
     end
+
     local mode = State.pickFarthestOnce and "farthest" or "nearest"
     State.pickFarthestOnce = false
     local coin = findCoin(mode, root)
@@ -736,6 +799,7 @@ local function farmRoundTick()
         task.wait(0.05)
     end
 end
+
 local function farmLoop()
     while active do
         if State.farm then
@@ -745,6 +809,7 @@ local function farmLoop()
         task.wait(0.03)
     end
 end
+
 local function hudLoop()
     while active do
         pcall(function()
@@ -754,6 +819,7 @@ local function hudLoop()
         task.wait(0.2)
     end
 end
+
 -- =====================================================================
 -- ANTI-AFK
 -- =====================================================================
@@ -765,6 +831,7 @@ LocalPlayer.Idled:Connect(function()
         end)
     end
 end)
+
 -- =====================================================================
 -- SERVER DISCOVERY / HOP
 -- =====================================================================
@@ -787,6 +854,7 @@ local ENDPOINTS = {
             .. (cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or "")
     end,
 }
+
 local HOP = {
     candidates = {},
     raw = {},
@@ -809,11 +877,13 @@ local HOP = {
     gen = 0,
     lastStats = { fetched = 0, filtered = 0, playing = nil, ping = nil },
 }
+
 local function setHopStatus(text, isError)
     HOP.status = text
     if isError then HOP.lastError = text end
     log("ServerHop: %s", text)
 end
+
 local function retryDelayFrom(headers, fallback)
     local h = headerValue(headers, "Retry-After")
     local r = headerValue(headers, "X-RateLimit-Reset")
@@ -821,9 +891,11 @@ local function retryDelayFrom(headers, fallback)
     local b = tonumber(r) or 0
     return math.clamp(math.max(a, b + 0.5, fallback or 5), 1, 40)
 end
+
 local function serverHopAvailable()
     return game.PlaceId == CONFIG.ExpectedPlaceId
 end
+
 local function isUsableServer(s)
     if type(s) ~= "table" then return false end
     local id = s.id
@@ -835,6 +907,7 @@ local function isUsableServer(s)
     if id == game.JobId then return false end
     return true
 end
+
 local function filterAndSortServers(raw)
     local seen, all = {}, {}
     local now = os.clock()
@@ -880,6 +953,7 @@ local function filterAndSortServers(raw)
     HOP.lastStats.playing = matches[1] and tonumber(matches[1].playing) or nil
     return matches
 end
+
 local function fetchServerPage(cursor)
     local now = os.clock()
     if now < HOP.cooldownUntil then
@@ -900,6 +974,7 @@ local function fetchServerPage(cursor)
         task.wait(1.5 - (now - kept[#kept]))
         now = os.clock()
     end
+
     local lastErr = "нет доступного endpoint"
     local tried = 0
     for offset = 0, #ENDPOINTS - 1 do
@@ -933,6 +1008,7 @@ local function fetchServerPage(cursor)
     HOP.poolAt = os.clock()
     return nil, nil, lastErr
 end
+
 local function refreshServers(force)
     local now = os.clock()
     if not serverHopAvailable() then
@@ -947,6 +1023,7 @@ local function refreshServers(force)
     end
     if HOP.candidates[1] and not force and not stale and recentUsable > 0 then return true end
     if now < HOP.cooldownUntil then return #HOP.candidates > 0 end
+
     local raw, cursor, pages = {}, nil, 0
     while pages < 2 do
         local data, nextCursor, err = fetchServerPage(cursor)
@@ -972,6 +1049,7 @@ local function refreshServers(force)
     end
     return true
 end
+
 local function pickServer()
     if #HOP.candidates == 0 then return nil end
     -- Randomize among the best TopN so several bots don't all pick the same instance.
@@ -979,6 +1057,7 @@ local function pickServer()
     local idx = math.random(1, limit)
     return table.remove(HOP.candidates, idx)
 end
+
 local function noteTeleportFailed(reason)
     if HOP.busy or HOP.expectedJob then
         HOP.busy = false
@@ -989,6 +1068,7 @@ local function noteTeleportFailed(reason)
         setHopStatus("телепорт не удался: " .. tostring(reason), true)
     end
 end
+
 local function attemptTeleport(jobId, manual)
     local now = os.clock()
     if HOP.busy then return false end
@@ -1010,6 +1090,7 @@ local function attemptTeleport(jobId, manual)
     setHopStatus("телепорт на " .. tostring(jobId), false)
     return true
 end
+
 local function requestHop(reason, manual)
     if not serverHopAvailable() then
         setHopStatus("неверный PlaceId", true)
@@ -1065,12 +1146,14 @@ local function requestHop(reason, manual)
     end)
     return true
 end
+
 local function purgeRecent()
     local now = os.clock()
     for id, t in pairs(HOP.recent) do
         if now - t > CONFIG.RecentServerTtl then HOP.recent[id] = nil end
     end
 end
+
 local function autoHopLoop()
     while active do
         task.wait(5)
@@ -1100,6 +1183,7 @@ local function autoHopLoop()
         end
     end
 end
+
 -- TeleportInitFailed is delivered to the client that initiated the teleport.
 pcall(function()
     TeleportService.TeleportInitFailed:Connect(function(player, result, message)
@@ -1110,6 +1194,7 @@ pcall(function()
         end
     end)
 end)
+
 pcall(function()
     GuiService.ErrorMessageChanged:Connect(function(message)
         if not message or not HOP.busy or not HOP.expectedJob then return end
@@ -1124,6 +1209,7 @@ pcall(function()
         end
     end)
 end)
+
 -- =====================================================================
 -- SERVER CONTROL (register / poll / commands)
 -- =====================================================================
@@ -1137,6 +1223,7 @@ local function currentStates()
         autohop = State.autohop,
     }
 end
+
 local function telemetry()
     local now = os.clock()
     local elapsed = math.max(now - State.scriptStartedAt, 0.01)
@@ -1153,7 +1240,9 @@ local function telemetry()
         hop = string.sub(tostring(HOP.status or ""), 1, 140),
     }
 end
+
 local setFeature -- forward declaration for handleCommand
+
 local function handleCommand(cmd)
     if type(cmd) ~= "string" then return end
     if cmd == "farm_on" then setFeature("farm", true)
@@ -1171,6 +1260,7 @@ local function handleCommand(cmd)
     elseif cmd == "server_hop" then requestHop("команда с сервера", true)
     else log("Неизвестная команда: %s", cmd) end
 end
+
 setFeature = function(key, value)
     value = value == true
     if key == "farm" then
@@ -1196,19 +1286,31 @@ setFeature = function(key, value)
         end
     end
 end
+
 local function applyRemoteStates(states)
     if type(states) ~= "table" then return end
     for _, key in ipairs({ "farm", "fling", "kill", "antifling", "avoidhacks", "autohop" }) do
-        if type(states[key]) == "boolean" then setFeature(key, states[key]) end
+        if type(states[key]) == "boolean" then
+            local ok, err = pcall(setFeature, key, states[key])
+            if not ok then warnOnly("Не удалось применить %s: %s", key, tostring(err)) end
+        end
     end
 end
+
 local function processControlResponse(res)
     if type(res) ~= "table" then return end
     if type(res.commands) == "table" then
-        for _, cmd in ipairs(res.commands) do pcall(handleCommand, cmd) end
+        for _, cmd in ipairs(res.commands) do
+            local ok, err = pcall(handleCommand, cmd)
+            if not ok then warnOnly("Команда %s не выполнена: %s", tostring(cmd), tostring(err)) end
+        end
     end
-    if type(res.states) == "table" then applyRemoteStates(res.states) end
+    if type(res.states) == "table" then
+        local ok, err = pcall(applyRemoteStates, res.states)
+        if not ok then warnOnly("Ошибка синхронизации состояний: %s", tostring(err)) end
+    end
 end
+
 local function registrationPayload(extra)
     local payload = {
         userid = LocalPlayer.UserId,
@@ -1231,33 +1333,41 @@ local function registrationPayload(extra)
     if extra then for k, v in pairs(extra) do payload[k] = v end end
     return payload
 end
+
 local function register()
     local res = postLocal("/register", registrationPayload())
     if res then
+        if not active then return end
         if httpWarned then log("Связь с control-сервером восстановлена") end
         httpWarned = false
-        processControlResponse(res)
+        local okProcess, errProcess = pcall(processControlResponse, res)
+        if not okProcess then warnOnly("Ошибка ответа /register: %s", tostring(errProcess)) end
     else
         if not httpWarned then warnOnly("Control-сервер недоступен (%s) — повторяю", CONFIG.BaseUrl) end
         httpWarned = true
     end
 end
+
 local function pollLoop()
     local delay = CONFIG.PollInterval
     while active and pollRunning do
         task.wait(delay)
+        if not active or not pollRunning then break end
         local payload = registrationPayload({ diagnostics = true })
         local res = postLocal("/poll", payload)
         if res then
+            if not active or not pollRunning then break end
             delay = CONFIG.PollInterval
             httpFailures = 0
-            processControlResponse(res)
+            local okProcess, errProcess = pcall(processControlResponse, res)
+            if not okProcess then warnOnly("Ошибка ответа /poll: %s", tostring(errProcess)) end
         else
             httpFailures = httpFailures + 1
             delay = math.min(CONFIG.PollInterval * (2 ^ math.min(httpFailures - 1, 3)), 8)
         end
     end
 end
+
 -- =====================================================================
 -- START / STOP
 -- =====================================================================
@@ -1274,24 +1384,36 @@ local function stopAll(reason)
     farmNoClip(false)
     if reason then log("Остановлен: %s", reason) end
 end
-_G.__MM2_WINTER_STOP = function() stopAll("reload") end
-if type(getgenv) == "function" then
-    getgenv().MM2Winter = {
-        version = VERSION,
-        config = CONFIG,
-        state = State,
-        hop = HOP,
-        diagnostics = { telemetry = function() local ok, r = pcall(telemetry); return ok and r or nil end },
-        stop = _G.__MM2_WINTER_STOP,
-        requestHop = requestHop,
-        fling = { start = beginFling, stop = stopFling },
-    }
+
+local function requestStopFromExternal(reason)
+    if rawget(ENV, "__MM2_WINTER_INSTANCE") == INSTANCE_ID then
+        stopAll(reason or "reload")
+    end
 end
+rawset(ENV, "__MM2_WINTER_STOP", requestStopFromExternal)
+rawset(ENV, "__MM2_WINTER_INSTANCE", INSTANCE_ID)
+rawset(_G, "__MM2_WINTER_STOP", requestStopFromExternal)
+rawset(_G, "__MM2_WINTER_INSTANCE", INSTANCE_ID)
+
+if type(getgenv) == "function" then
+    local api = getgenv().MM2Winter or {}
+    api.version = VERSION
+    api.config = CONFIG
+    api.state = State
+    api.hop = HOP
+    api.diagnostics = { telemetry = function() local ok, r = pcall(telemetry); return ok and r or nil end }
+    api.stop = requestStopFromExternal
+    api.requestHop = requestHop
+    api.fling = { start = beginFling, stop = stopFling }
+    getgenv().MM2Winter = api
+end
+
 math.randomseed(os.clock() * 1000000 % 2147483647)
 log("MM2 Winter Farm v%s запущен | place=%s | user=%s", VERSION, tostring(game.PlaceId), tostring(LocalPlayer.UserId))
 if game.PlaceId ~= CONFIG.ExpectedPlaceId then
     warnOnly("PlaceId=%d, ожидался MM2 (%d) — фарм/хоп могут не работать", game.PlaceId, CONFIG.ExpectedPlaceId)
 end
+
 task.spawn(flingLoop)
 task.spawn(farmLoop)
 task.spawn(hudLoop)
