@@ -1,1000 +1,1327 @@
--- =====================================================================
--- FARM SCRIPT (HTTP controlled) — Xeno / autoexec, без GUI
--- FindAndJoin: limit=25, 3 страницы, playing == 2, пропуск первых 30
--- + экспоненциальный backoff при 429 (750ms -> 1.5s -> 3s -> 6s)
--- + кэш серверов не сбрасывается при 429
--- + при неудаче берёт следующий индекс из кэша (1300 -> 1301)
--- =====================================================================
-local TweenService = game:GetService("TweenService")
-local VirtualUser = game:GetService("VirtualUser")
-local RunService = game:GetService("RunService")
-local Workspace = game:GetService("Workspace")
+--[[
+  MM2 Winter Farm / Control  v2.0.0
+  Client-side Luau script for Xeno / Solara (Roblox).
+  Что изменено по сравнению с исходным mm2:
+  * Fling переписан по открытому Infinite Yield (EdgeIY/infiniteyield, команды fling/unfling):
+    BodyAngularVelocity 99999 + импульс 0.2/0.1 с, Massless, CustomPhysicalProperties(100, .3, .5).
+    Для MM2 добавлено наведение корня персонажа на убийцу (CFrame в Heartbeat).
+  * Поиск серверов: новый публичный endpoint public-server-browser-service + v2 + старый v1,
+    respect Retry-After / X-RateLimit-Reset, локальный лимит 3 запроса/60 с, кэш страниц.
+  * Выбор сервера: дедупликация, фильтр по числу игроков/пингу, исключение недавно посещённых,
+    случайный выбор из лучших, а не фиксированный пропуск 30 серверов.
+  * Починены Antifling, Kill, Avoid Hacks, счёт монет, зависание hasGamepass, утечки циклов.
+  * Добавлен Auto-Hop (управляется с сервера: autohop_on / autohop_off).
+  Источник идеи флинга (MIT): https://github.com/EdgeIY/infiniteyield/blob/master/source
+  Публичный endpoint серверов: games.roblox.com (неофициальный, может измениться).
+--]]
+local VERSION = "2.0.0"
+if type(_G.__MM2_WINTER_STOP) == "function" then
+    pcall(_G.__MM2_WINTER_STOP)
+end
+local CONFIG = {
+    BaseUrl = "http://127.0.0.1:5000",
+    -- The updated control panel serves /mm2.lua locally. GitHub raw remains a
+    -- fallback (it still points at the old upstream until you push the new mm2.lua).
+    ScriptUrl = "http://127.0.0.1:5000/mm2.lua",
+    FallbackScriptUrl = "https://raw.githubusercontent.com/getikgd-tech/mm2/refs/heads/main/mm2",
+    ExpectedPlaceId = 142823291,
+    PollInterval = 1.0,
+    DataPollInterval = 0.25,
+    TweenSpeed = 20,
+    HopSpeed = 20,
+    -- population for hop
+    TargetPlayers = 2,
+    FallbackPlayerCounts = { 1 },
+    SoftMaxPing = 300,
+    TopN = 12,
+    RecentServerTtl = 600,       -- не возвращаться на сервер 10 минут
+    PoolTtl = 35,                -- кэш списка серверов
+    HopMinInterval = 25,
+    AutoHopGrace = 15,
+    AutoHopCrowded = 6,
+    AutoHopSlowFarm = false,     -- осторожно: по умолчанию только по населению
+    MinFarmRate = 30,            -- монет/мин, если AutoHopSlowFarm=true
+    AutoHopSlowAfter = 180,
+    HopWatchdog = 14,
+    HopRetries = 3,
+    -- Fling: сохраняем исходную логику — флинговать убийцу, когда игрок мёртв.
+    -- false = пытаться флинговать и живого убийцу (осторожно, заметно).
+    FlingOnlyWhenDead = true,
+    FlingRetryCooldown = 8,
+    FlingStopDistance = 1500,
+}
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local MarketplaceService = game:GetService("MarketplaceService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local MarketplaceService = game:GetService("MarketplaceService")
+local VirtualUser = game:GetService("VirtualUser")
 local GuiService = game:GetService("GuiService")
-local Stats = game:GetService("Stats")
-
 local LocalPlayer = Players.LocalPlayer
-local BASE_URL = "http://127.0.0.1:5000"
-local USER_ID = LocalPlayer.UserId
-
-local SCRIPT_URL = "https://raw.githubusercontent.com/getikgd-tech/mm2/refs/heads/main/mm2"
-local PlaceId = game.PlaceId
-
-math.randomseed(tick())
-
--- =====================================================================
--- СОСТОЯНИЯ
--- =====================================================================
-local haveelite = nil
-local cont = false
-local needflingmur = false
-local flagfling = true
-local map = nil
-local hackhere = false
-local hackhereon = false
-local pr = true
-
-local allcoin = 0
-local startcoin = 0
-local alltimestart = tick()
-local scriptStartTime = tick()
-
-local coinformat = nil
-local vkl = false
-local ingame = nil
-local canfarm = true
-local needkill = false
-local Character = nil
-local RootPart = nil
-local antiflingstart = false
-
-local hackers = {}
-local bots = {}
-local stats = {
-    StartScriptTime = tick(),
-    antiflingstart = false,
+local State = {
+    farm = false,
     fling = false,
-    ingame = nil,
+    kill = false,
+    antifling = false,
+    avoidhacks = false,
+    autohop = false,
+    alive = false,
+    inRound = false,
+    canFarm = true,
+    elite = false,
+    map = nil,
+    coinFrame = nil,
+    pickFarthestOnce = false,
+    totalCoins = 0,
+    lastHudCoins = nil,
+    farmStartedAt = nil,
+    scriptStartedAt = os.clock(),
+    lastNetworkError = "",
 }
-
-local cachedMurderer = nil
-local lastHopTime = 0
-local hopInProgress = false
-local antiflingDisabledForFling = false
-
-local NO_HOP_AFTER_START = 300
-local MIN_FARM_SPEED = 500
-
--- пинг-фильтр
-local MAX_PING = 150
-local REAL_PING_CHECK_DELAY = 8
-
--- не берём первые N серверов (их видит весь Роблокс)
-local SKIP_FIRST = 30
-
--- параметры API
-local API_LIMIT = 25       -- при limit=100 API отдаёт 1 страницу и null курсор
-local API_MAX_PAGES = 3    -- дальше курсор умирает на ~700 серверах
-
--- анти-AFK
-LocalPlayer.Idled:Connect(function()
-    VirtualUser:CaptureController()
-    VirtualUser:ClickButton2(Vector2.new())
-end)
-
+local Fling = {
+    active = false,
+    token = 0,
+    connection = nil,
+    angular = nil,
+    saved = {},
+    character = nil,
+    targetName = nil,
+    targetStartPos = nil,
+    startedAt = 0,
+    lastStartedAt = 0,
+    lastStopAt = 0,
+    status = "off",
+}
+local active = true
+local httpWarned = false
+local httpFailures = 0
+local pollRunning = true
+local function log(fmt, ...)
+    if select("#", ...) > 0 then
+        print("[MM2] " .. string.format(fmt, ...))
+    else
+        print("[MM2] " .. tostring(fmt))
+    end
+end
+local function warnOnly(fmt, ...)
+    if select("#", ...) > 0 then
+        warn("[MM2] " .. string.format(fmt, ...))
+    else
+        warn("[MM2] " .. tostring(fmt))
+    end
+end
+local function getRoot(character)
+    if not character then return nil end
+    local ok, root = pcall(function()
+        return character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+    end)
+    if ok and root and root:IsA("BasePart") then return root end
+    return nil
+end
+local function getHumanoid(character)
+    if not character then return nil end
+    local ok, hum = pcall(function() return character:FindFirstChildOfClass("Humanoid") end)
+    if ok and hum and hum:IsA("Humanoid") and hum.Health > 0 then return hum end
+    return nil
+end
+local function ownCharacter()
+    return LocalPlayer.Character
+end
 -- =====================================================================
--- HTTP helpers
+-- HTTP
 -- =====================================================================
-local function http_post(path, body)
-    local url = BASE_URL .. path
-    local payload = HttpService:JSONEncode(body)
+local function headerValue(headers, wanted)
+    if type(headers) ~= "table" then return nil end
+    local w = string.lower(wanted)
+    for k, v in pairs(headers) do
+        if string.lower(tostring(k)) == w then return v end
+    end
+    return nil
+end
+local function httpRequest(method, url, body, headers)
+    local hdrs = { ["Accept"] = "application/json" }
+    if headers then
+        for k, v in pairs(headers) do hdrs[k] = v end
+    end
+    if body then hdrs["Content-Type"] = "application/json" end
+    -- request() gives status codes; Xeno and Solara both expose it.
     if type(request) == "function" then
-        local ok, res = pcall(function()
-            return request({
-                Url = url,
-                Method = "POST",
-                Headers = { ["Content-Type"] = "application/json" },
-                Body = payload,
-            })
-        end)
-        if ok and res and res.Body then
-            local ok2, dec = pcall(function() return HttpService:JSONDecode(res.Body) end)
-            if ok2 then return dec end
-        else
-            warn("[HTTP] request failed: " .. tostring(res))
+        local ok, res = pcall(request, { Url = url, Method = method, Headers = hdrs, Body = body })
+        if ok and type(res) == "table" and (res.Body ~= nil or res.body ~= nil) then
+            local status = tonumber(res.StatusCode or res.status_code or res.status or 0) or 0
+            local respBody = res.Body or res.body or ""
+            local respHeaders = res.Headers or res.headers or {}
+            return status, tostring(respBody), respHeaders
         end
-        return nil
     end
+    -- Fallback for executors without request().
     local ok, res = pcall(function()
-        return HttpService:PostAsync(url, payload, Enum.HttpContentType.ApplicationJson)
+        return HttpService:RequestAsync({ Url = url, Method = method, Headers = hdrs, Body = body })
     end)
-    if ok and res then
-        local ok2, dec = pcall(function() return HttpService:JSONDecode(res) end)
-        if ok2 then return dec end
-    else
-        warn("[HTTP] PostAsync failed: " .. tostring(res))
+    if ok and type(res) == "table" then
+        return tonumber(res.StatusCode) or 0, tostring(res.Body or ""), res.Headers or {}
+    end
+    -- Some executors restrict browser-like headers in RequestAsync; retry minimally.
+    local minimal = { ["Accept"] = "application/json" }
+    if body then minimal["Content-Type"] = "application/json" end
+    local ok2, res2 = pcall(function()
+        return HttpService:RequestAsync({ Url = url, Method = method, Headers = minimal, Body = body })
+    end)
+    if ok2 and type(res2) == "table" then
+        return tonumber(res2.StatusCode) or 0, tostring(res2.Body or ""), res2.Headers or {}
+    end
+    return 0, tostring(res), {}
+end
+local function decodeJson(text)
+    local ok, data = pcall(function() return HttpService:JSONDecode(text) end)
+    if ok then return data end
+    return nil
+end
+local function postLocal(path, payload)
+    local status, body = httpRequest("POST", CONFIG.BaseUrl .. path, HttpService:JSONEncode(payload))
+    if status >= 200 and status < 300 then
+        return decodeJson(body) or { ok = true }
     end
     return nil
 end
-
-local function current_states()
-    return {
-        farm = vkl,
-        fling = needflingmur,
-        kill = needkill,
-        antifling = antiflingstart,
-        avoidhacks = hackhereon,
-    }
-end
-
-local handle_command -- forward
-
-local function apply_states_from_server(states)
-    if type(states) ~= "table" then return end
-    if states.farm ~= nil and states.farm ~= vkl then
-        handle_command(states.farm and "farm_on" or "farm_off")
-    end
-    if states.fling ~= nil and states.fling ~= needflingmur then
-        handle_command(states.fling and "fling_on" or "fling_off")
-    end
-    if states.kill ~= nil and states.kill ~= needkill then
-        handle_command(states.kill and "kill_on" or "kill_off")
-    end
-    if states.antifling ~= nil and states.antifling ~= antiflingstart then
-        handle_command(states.antifling and "antifling_on" or "antifling_off")
-    end
-    if states.avoidhacks ~= nil and states.avoidhacks ~= hackhereon then
-        handle_command(states.avoidhacks and "avoidhacks_on" or "avoidhacks_off")
-    end
-end
-
-local function register_client()
-    local res = http_post("/register", {
-        userid = USER_ID,
-        states = current_states(),
-    })
-    if res then
-        if res.commands then
-            for _, cmd in ipairs(res.commands) do
-                if handle_command then handle_command(cmd) end
-            end
-        end
-        if res.states then
-            apply_states_from_server(res.states)
-        end
-    end
-end
-
--- =====================================================================
--- ПОДСЧЁТ МОНЕТ
--- =====================================================================
-local function coinsave(coinnumber)
-    if startcoin ~= coinnumber then
-        if startcoin == 50 and coinnumber ~= 50 then
-            startcoin = 0
-            allcoin += coinnumber - startcoin
-            startcoin = coinnumber
-        else
-            if coinnumber - startcoin > 0 then
-                allcoin += coinnumber - startcoin
-                startcoin = coinnumber
-            else
-                startcoin = 0
-                allcoin += coinnumber - startcoin
-                startcoin = coinnumber
-            end
-        end
-    end
-end
-
--- =====================================================================
--- REQUEUE (один раз при старте)
--- =====================================================================
-queue_on_teleport(string.format(
-    'loadstring(game:HttpGet(%q))()',
-    SCRIPT_URL
-))
-print("[Requeue] перезапуск настроен")
-
--- =====================================================================
--- SERVER HOP (limit=25, 3 страницы, playing == 2, пропуск первых 30)
--- =====================================================================
-local cachedServerList = nil
-local cachedIndex = nil
-local lastChosenServerId = nil
-
-local function getPublicServers(maxPages)
-    local pages = maxPages or API_MAX_PAGES
-    local Servers, Cursor = {}, ""
-    local rawCount = 0
-    local backoff = 0.75  -- как в RoLocate: 150ms -> 750ms
-
-    for _ = 1, pages do
-        local Url = "https://games.roblox.com/v1/games/"..PlaceId.."/servers/Public?limit="..API_LIMIT.."&sortOrder=Desc"
-        if Cursor ~= "" then Url ..= "&cursor="..Cursor end
-
-        local ok, r = pcall(request, {Url = Url, Method = "GET"})
-        if not (ok and r and r.StatusCode == 200) then
-            local code = r and r.StatusCode or "nil"
-            warn("[HOP] API fail: " .. tostring(code))
-            if code == 429 then
-                warn("[HOP] Rate limited, ждём " .. backoff .. " сек...")
-                task.wait(backoff)
-                backoff = math.min(backoff * 2, 6)  -- 0.75 -> 1.5 -> 3 -> 6
-                -- не break, повторяем эту же страницу
-                pages = pages + 1
-            else
-                break
-            end
-        else
-            local okDec, Data = pcall(function() return HttpService:JSONDecode(r.Body) end)
-            if okDec and Data then
-                for _, Srv in ipairs(Data.data or {}) do
-                    rawCount += 1
-                    Servers[#Servers + 1] = Srv
+-- Requeue only after a successful teleport; harmless to repeat.
+if type(queue_on_teleport) == "function" then
+    local requeueCode = string.format([[
+        local urls = { %q, %q }
+        for _, url in ipairs(urls) do
+            local ok, source = pcall(game.HttpGet, game, url)
+            if ok and type(source) == "string" and #source > 200 then
+                local fn = loadstring(source, "mm2-autorequeue")
+                if fn then
+                    local ran = pcall(fn)
+                    if ran then break end
                 end
-                Cursor = Data.nextPageCursor or ""
             end
-            if Cursor == "" then break end
-            task.wait(0.5)
         end
-    end
-
-    return Servers, rawCount
-end
-
-local function measureRealPing()
-    local ok, val = pcall(function()
-        local item = Stats.Network.ServerStatsItem["Data Ping"]
-        if item then
-            return item:GetValue()
-        end
-        return nil
+    ]], CONFIG.ScriptUrl, CONFIG.FallbackScriptUrl)
+    pcall(function()
+        queue_on_teleport(requeueCode)
     end)
-    if ok and type(val) == "number" then
-        return val
+else
+    warnOnly("queue_on_teleport отсутствует — после телепорта придётся запустить скрипт вручную")
+end
+-- =====================================================================
+-- COINS / ROUND STATE
+-- =====================================================================
+local function findCoinFrame()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local main = pg and pg:FindFirstChild("MainGUI")
+    local gameGui = main and main:FindFirstChild("Game")
+    local coinBags = gameGui and gameGui:FindFirstChild("CoinBags")
+    local container = coinBags and coinBags:FindFirstChild("Container")
+    if not container then return nil end
+    for _, bag in ipairs(container:GetChildren()) do
+        if bag:IsA("Frame") and bag.Visible then
+            State.coinFrame = bag
+            return bag
+        end
     end
     return nil
 end
-
-local function buildSuitableServerList()
-    local rawServers, rawCount = getPublicServers(API_MAX_PAGES)
-    warn("[HOP] Получено сырых серверов: " .. tostring(rawCount))
-
-    local Servers = {}
-    local skippedByPing = 0
-    local noPingField = 0
-    local skippedPlaying = 0
-
-    -- ТОЛЬКО playing == 2, никаких fallback на < 4
-    for _, Srv in ipairs(rawServers) do
-        if Srv.playing == 2 and Srv.id ~= game.JobId then
-            local ping = Srv.ping
-            if type(ping) == "number" then
-                if ping <= MAX_PING then
-                    Servers[#Servers + 1] = Srv.id
-                else
-                    skippedByPing += 1
-                end
-            else
-                noPingField += 1
-                Servers[#Servers + 1] = Srv.id
-            end
-        else
-            skippedPlaying += 1
-        end
-    end
-
-    warn("[HOP] Подходящих серверов (playing == 2): " .. #Servers
-        .. " | отсеяно по ping > " .. MAX_PING .. ": " .. skippedByPing
-        .. " | без поля ping: " .. noPingField
-        .. " | отсеяно по playing/JobId: " .. skippedPlaying)
-
-    -- Fallback только: playing == 2 без фильтра по пингу
-    if #Servers == 0 then
-        warn("[HOP] Нет серверов с playing == 2 и ping <= " .. MAX_PING .. " — fallback playing == 2 без пинга")
-        for _, Srv in ipairs(rawServers) do
-            if Srv.playing == 2 and Srv.id ~= game.JobId then
-                Servers[#Servers + 1] = Srv.id
-            end
-        end
-        warn("[HOP] Fallback playing == 2 без пинга: серверов: " .. #Servers)
-    end
-
-    if #Servers == 0 then
-        warn("[HOP] Серверов с playing == 2 нет вообще — хоп отменён")
-    end
-
-    return Servers
+local function hudCoins()
+    local bag = State.coinFrame
+    if not bag or not bag.Visible then bag = findCoinFrame() end
+    if not bag then return nil end
+    local ok, text = pcall(function()
+        return bag.CurrencyFrame.Icon.Coins.Text
+    end)
+    if ok then return tonumber(text) end
+    return nil
 end
-
-local function getNextServer()
-    if not cachedServerList or #cachedServerList == 0 then
-        cachedServerList = buildSuitableServerList()
-        if #cachedServerList == 0 then
-            return nil
-        end
-        local minIdx = math.min(SKIP_FIRST + 1, #cachedServerList)
-        local maxIdx = #cachedServerList
-        if minIdx > maxIdx then
-            minIdx = 1
-        end
-        cachedIndex = math.random(minIdx, maxIdx)
+local function observeCoins(n)
+    if not n then return end
+    local prev = State.lastHudCoins
+    if prev == nil then
+        State.lastHudCoins = n
+        return
+    end
+    if n == prev then return end
+    if n < prev then
+        -- HUD обнулился/начался новый раунд
+        State.totalCoins = State.totalCoins + n
     else
-        cachedIndex = cachedIndex + 1
-        if cachedIndex > #cachedServerList then
-            warn("[HOP] Список серверов кончился — пересобираем")
-            cachedServerList = buildSuitableServerList()
-            cachedIndex = nil
-            if #cachedServerList == 0 then
-                return nil
-            end
-            local minIdx = math.min(SKIP_FIRST + 1, #cachedServerList)
-            local maxIdx = #cachedServerList
-            if minIdx > maxIdx then
-                minIdx = 1
-            end
-            cachedIndex = math.random(minIdx, maxIdx)
-        end
+        State.totalCoins = State.totalCoins + (n - prev)
     end
-
-    local chosen = cachedServerList[cachedIndex]
-    warn("[HOP] Выбран сервер index " .. tostring(cachedIndex) .. " из " .. #cachedServerList .. " (" .. tostring(chosen) .. ")")
-    return chosen
+    State.lastHudCoins = n
 end
-
-local function FindAndJoin()
-    if hopInProgress then return false end
-    hopInProgress = true
-
-    local chosen = getNextServer()
-    if not chosen then
-        warn("[HOP] Нет серверов — пропускаем хоп")
-        hopInProgress = false
-        return false
-    end
-
-    lastChosenServerId = chosen
-    warn("[HOP] Телепорт на сервер " .. tostring(chosen))
-    TeleportService:TeleportToPlaceInstance(PlaceId, chosen, Players.LocalPlayer)
-
-    lastHopTime = tick()
-    hopInProgress = false
-
-    task.spawn(function()
-        task.wait(REAL_PING_CHECK_DELAY)
-        local realPing = measureRealPing()
-        if realPing and realPing > MAX_PING then
-            warn("[HOP] Реальный пинг " .. math.floor(realPing) .. " мс > " .. MAX_PING .. " мс — берём следующий сервер")
-            if (tick() - lastHopTime > 30) and not hopInProgress then
-                hopToGoodServer()
+local function resetRoundVars()
+    State.map = nil
+    State.canFarm = true
+end
+local function setFarm(action)
+    if action and not State.farm then
+        State.farm = true
+        State.canFarm = true
+        State.farmStartedAt = os.clock()
+        local token = (setFarm.token or 0) + 1
+        setFarm.token = token
+        task.spawn(function()
+            while active and State.farm and setFarm.token == token do
+                pcall(function()
+                    local n = hudCoins()
+                    if n then observeCoins(n) end
+                end)
+                task.wait(0.2)
             end
+        end)
+    elseif not action then
+        State.farm = false
+    end
+end
+local function updateGameState()
+    local ok, data = pcall(function()
+        return ReplicatedStorage.Remotes.Gameplay.GetCurrentPlayerData:InvokeServer()
+    end)
+    if not ok or type(data) ~= "table" then return end
+    local prevAlive, prevInRound = State.alive, State.inRound
+    if next(data) == nil then
+        State.inRound = false
+        State.alive = false
+    else
+        local me = data[LocalPlayer.Name]
+        if type(me) == "table" and me.Dead ~= nil then
+            State.inRound = true
+            State.alive = (me.Dead == false)
         else
-            warn("[HOP] Реальный пинг: " .. tostring(realPing and math.floor(realPing) or "n/a") .. " мс — ок")
+            State.inRound = false
+            State.alive = false
         end
-    end)
-
-    return true
-end
-
-local function hopToGoodServer()
-    local ok, err = pcall(function()
-        FindAndJoin()
-    end)
-    if not ok then
-        warn("[HOP] hopToGoodServer error: " .. tostring(err))
-        hopInProgress = false
-        return false
     end
-    return true
+    if not prevInRound and State.inRound then resetRoundVars() end
+    if not prevAlive and State.alive then resetRoundVars() end
 end
-
-pcall(function()
-    GuiService.ErrorMessageChanged:Connect(function(msg)
-        if msg and msg ~= "" then
-            warn("[HOP] Teleport error: " .. tostring(msg))
-            task.wait(0.5)
-            hopInProgress = false
-            hopToGoodServer()
-        end
-    end)
-end)
-
--- =====================================================================
--- ЛОГИКА ХОПА
--- =====================================================================
-task.spawn(function()
-    repeat task.wait() until game:IsLoaded()
-    task.wait(5)
-
-    while true do
-        local others = 0
-        for _, p in pairs(Players:GetPlayers()) do
-            if p ~= LocalPlayer then others += 1 end
-        end
-        local total = others + 1
-        local elapsed = tick() - scriptStartTime
-
-        local needHop = false
-        local reason = ""
-
-        if total <= 1 then
-            needHop = true
-            reason = "игроков <= 1 (сразу)"
-        elseif total > 6 then
-            needHop = true
-            reason = "игроков > 6 (сразу)"
-        elseif elapsed > NO_HOP_AFTER_START then
-            local finaltime = math.max(1, tick() - alltimestart)
-            local farmSpeed = allcoin / finaltime
-            if farmSpeed < MIN_FARM_SPEED then
-                needHop = true
-                reason = "скорость фарма " .. tostring(math.floor(farmSpeed)) .. " < 500 (после 5 мин)"
-            end
-        end
-
-        if needHop and (tick() - lastHopTime > 30) and not hopInProgress then
-            warn("[HOP] Хопаемся: " .. reason .. " (всего игроков: " .. total .. ")")
-            hopToGoodServer()
-        end
-
-        task.wait(15)
-    end
-end)
-
--- =====================================================================
--- ANTIFLING
--- =====================================================================
-antifling = nil
-function antiflingstartrender()
-    if antifling then
-        antifling:Disconnect()
-        antifling = nil
-    end
-    antifling = RunService.Stepped:Connect(function()
-        if antiflingstart == false then
-            return
-        end
-        if antiflingDisabledForFling then
-            return
-        end
-        for _, player in pairs(Players:GetPlayers()) do
-            if player ~= LocalPlayer and player.Character then
-                for _, part in pairs(player.Character:GetDescendants()) do
-                    if part:IsA("BasePart") then
-                        part.CanCollide = false
-                    end
-                end
-            end
-        end
-    end)
-end
-
--- =====================================================================
--- ELITE
--- =====================================================================
-function hasGamepass()
+local function updateGamepass()
+    local owns = false
     local okEvent, ev = pcall(function()
         return ReplicatedStorage.Remotes.Events.GetEvents:InvokeServer()
     end)
     if okEvent and type(ev) == "table" then
         for _, data in pairs(ev) do
             if type(data) == "table" and data.Status == "Started" then
-                return true
+                owns = true
+                break
             end
         end
     end
-    local okPass, owns = pcall(function()
-        return MarketplaceService:UserOwnsGamePassAsync(LocalPlayer.UserId, 429957)
-    end)
-    return okPass and owns == true
-end
-
-while cont == false do
-    local info = hasGamepass()
-    if info == true or info == false then
-        haveelite = info
-        cont = true
+    if not owns then
+        local okPass, val = pcall(function()
+            return MarketplaceService:UserOwnsGamePassAsync(LocalPlayer.UserId, 429957)
+        end)
+        owns = okPass and val == true
     end
+    State.elite = owns
 end
-
 -- =====================================================================
--- NOCLIP
+-- FARM NAVIGATION
 -- =====================================================================
-local function noclipfarm2(tf)
-    if LocalPlayer.Character then
-        for _, i in pairs(LocalPlayer.Character:GetChildren()) do
-            if i:IsA("BasePart") and i.Name ~= "HumanoidRootPart" then
-                i.CanCollide = tf
-            end
-        end
-    end
-end
-
-local function noclipfarm()
-    if canfarm == true then noclipfarm2(false) else noclipfarm2(true) end
-end
-
--- =====================================================================
--- MURDERER
--- =====================================================================
-local function GetMurderer()
-    local ok, result = pcall(function()
-        local roles = ReplicatedStorage:FindFirstChild("GetPlayerData", true):InvokeServer()
-        for name, data in pairs(roles) do
-            if data.Role == "Murderer" and name ~= LocalPlayer.Name then
-                return name
+local function refreshMap()
+    local found = nil
+    local ok = pcall(function()
+        for _, obj in ipairs(Workspace:GetChildren()) do
+            if obj:FindFirstChild("CoinContainer") then
+                found = obj
+                break
             end
         end
     end)
-    if ok and result then
-        return result
+    State.map = ok and found or nil
+    return State.map
+end
+local function canFlyToCoin(coin)
+    if not coin or not coin.Parent or not coin:IsA("BasePart") then return false end
+    if coin.Name == "HumanoidRootPart" then return false end
+    return coin:FindFirstChild("TouchInterest") ~= nil
+end
+local function findCoin(mode, root)
+    local map = State.map
+    if not map or not root then return nil end
+    local container = map:FindFirstChild("CoinContainer")
+    if not container then return nil end
+    local best, bestDist = nil, math.huge
+    for _, coin in ipairs(container:GetChildren()) do
+        if canFlyToCoin(coin) then
+            local dist = (root.Position - coin.Position).Magnitude
+            if not best then
+                best, bestDist = coin, dist
+            elseif mode == "farthest" and dist > bestDist then
+                best, bestDist = coin, dist
+            elseif mode ~= "farthest" and dist < bestDist then
+                best, bestDist = coin, dist
+            end
+        end
+    end
+    return best
+end
+local function flyTo(position, speed)
+    local char = ownCharacter()
+    local root = getRoot(char)
+    if not root then return nil end
+    local distance = (position - root.Position).Magnitude
+    if distance < 0.5 then return nil, 0 end
+    local tweenInfo = TweenInfo.new(distance / speed, Enum.EasingStyle.Linear)
+    local ok, tween = pcall(function()
+        return TweenService:Create(root, tweenInfo, { CFrame = CFrame.new(position.X, position.Y, position.Z) })
+    end)
+    if not ok or not tween then return nil end
+    tween:Play()
+    return tween, distance / speed
+end
+local function farmNoClip(enabled)
+    if Fling and Fling.active then return end
+    local char = ownCharacter()
+    if not char then return end
+    for _, part in ipairs(char:GetChildren()) do
+        if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+            pcall(function() part.CanCollide = not enabled end)
+        end
+    end
+end
+local function roundCoinsDone()
+    local bag = State.coinFrame or findCoinFrame()
+    if not bag or not bag.Visible then return false end
+    local coins = hudCoins()
+    local target = State.elite and 50 or 40
+    return coins ~= nil and coins >= target
+end
+-- =====================================================================
+-- ROLES
+-- =====================================================================
+local Roles = { murderer = nil, at = 0 }
+local function scanForMurdererByTools()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local containers = { p.Character, p:FindFirstChild("Backpack") }
+            for _, container in ipairs(containers) do
+                if container then
+                    for _, item in ipairs(container:GetChildren()) do
+                        if item:IsA("Tool") and string.find(string.lower(item.Name), "knife", 1, true) then
+                            return p.Name
+                        end
+                    end
+                end
+            end
+        end
     end
     return nil
 end
-
-task.spawn(function()
-    while true do
-        task.wait(1)
-        if stats.ingame == true then
-            local m = GetMurderer()
-            if m then
-                cachedMurderer = m
+local function scanRoles()
+    local ok, roles = pcall(function()
+        return ReplicatedStorage:FindFirstChild("GetPlayerData", true):InvokeServer()
+    end)
+    if ok and type(roles) == "table" then
+        for name, data in pairs(roles) do
+            if type(data) == "table" and data.Role == "Murderer" and name ~= LocalPlayer.Name then
+                return name
             end
-        else
-            if cachedMurderer then
-                local mp = Players:FindFirstChild(cachedMurderer)
-                if not mp or not mp.Character then
-                    cachedMurderer = nil
-                else
-                    local hum = mp.Character:FindFirstChildOfClass("Humanoid")
-                    if not hum or hum.Health <= 0 then
-                        cachedMurderer = nil
+        end
+    end
+    -- Some versions expose the same info through Gameplay.GetCurrentPlayerData.
+    local ok2, data = pcall(function()
+        return ReplicatedStorage.Remotes.Gameplay.GetCurrentPlayerData:InvokeServer()
+    end)
+    if ok2 and type(data) == "table" then
+        for name, d in pairs(data) do
+            if type(d) == "table" and (d.Role == "Murderer" or d.Role == "Murder") and name ~= LocalPlayer.Name then
+                return name
+            end
+        end
+    end
+    return scanForMurdererByTools()
+end
+local function getMurderer()
+    local now = os.clock()
+    if now - Roles.at < 0.5 then return Roles.murderer end
+    Roles.at = now
+    local ok, name = pcall(scanRoles)
+    Roles.murderer = ok and name or nil
+    return Roles.murderer
+end
+local alivePlayerRoot
+local function aliveMurderer()
+    local name = getMurderer()
+    if not name then return nil, nil end
+    return alivePlayerRoot(name)
+end
+alivePlayerRoot = function(name)
+    if type(name) ~= "string" or name == "" then return nil, nil end
+    local p = Players:FindFirstChild(name)
+    if not p then return nil, nil end
+    local char = p.Character
+    if not char then return nil, nil end
+    local hum = getHumanoid(char)
+    local root = getRoot(char)
+    if hum and root then return p, root end
+    return nil, nil
+end
+-- =====================================================================
+-- FLING (Infinite Yield method + target homing)
+-- =====================================================================
+local stopFling
+local function restoreFling(reason)
+    Fling.active = false
+    Fling.token = Fling.token + 1
+    if Fling.connection then
+        pcall(function() Fling.connection:Disconnect() end)
+        Fling.connection = nil
+    end
+    for _, s in ipairs(Fling.saved) do
+        local part = s.part
+        if part and part.Parent then
+            pcall(function()
+                if s.cpp ~= nil then part.CustomPhysicalProperties = s.cpp end
+                part.Massless = s.massless
+                part.CanCollide = s.canCollide
+                part.Velocity = Vector3.zero
+            end)
+        end
+    end
+    Fling.saved = {}
+    local angular = Fling.angular
+    Fling.angular = nil
+    if angular then pcall(function() angular:Destroy() end) end
+    local char = Fling.character
+    if char then
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BodyAngularVelocity") and d.Name == "MM2WinterFling" then
+                pcall(function() d:Destroy() end)
+            end
+        end
+    end
+    Fling.character = nil
+    Fling.targetName = nil
+    Fling.targetStartPos = nil
+    Fling.status = "off"
+    Fling.lastStopAt = os.clock()
+    if reason and reason ~= "toggle" and reason ~= "script" then
+        log("Fling остановлен: %s", reason)
+    end
+end
+local function beginFling(targetName, targetRoot)
+    if not active or not State.fling then return false end
+    local char = ownCharacter()
+    local root = getRoot(char)
+    if not char or not root or not targetRoot then return false end
+    if Fling.active then stopFling("retarget") end
+    Fling.token = Fling.token + 1
+    local token = Fling.token
+    Fling.active = true
+    Fling.character = char
+    Fling.targetName = targetName
+    Fling.targetStartPos = targetRoot.Position
+    Fling.startedAt = os.clock()
+    Fling.lastStartedAt = Fling.startedAt
+    Fling.status = "flinging " .. tostring(targetName)
+    Fling.saved = {}
+    -- Based on EdgeIY/infiniteyield: fling command (MIT).
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") then
+            local s = { part = d }
+            pcall(function()
+                s.cpp = d.CustomPhysicalProperties
+                s.massless = d.Massless
+                s.canCollide = d.CanCollide
+                d.CustomPhysicalProperties = PhysicalProperties.new(100, 0.3, 0.5)
+                d.Massless = true
+                d.Velocity = Vector3.zero
+                d.CanCollide = false
+            end)
+            Fling.saved[#Fling.saved + 1] = s
+        end
+    end
+    local ok, bav = pcall(function()
+        local b = Instance.new("BodyAngularVelocity")
+        b.Name = "MM2WinterFling"
+        b.AngularVelocity = Vector3.new(0, 99999, 0)
+        b.MaxTorque = Vector3.new(0, math.huge, 0)
+        b.P = math.huge
+        b.Parent = root
+        return b
+    end)
+    if not ok or not bav then
+        warnOnly("Fling: не удалось создать BodyAngularVelocity (%s)", tostring(bav))
+        restoreFling("init")
+        return false
+    end
+    Fling.angular = bav
+    -- IY-style pulse: 0.2 s spin, 0.1 s pause.
+    task.spawn(function()
+        while Fling.active and Fling.token == token do
+            local b = Fling.angular
+            if not b or not b.Parent then break end
+            pcall(function() b.AngularVelocity = Vector3.new(0, 99999, 0) end)
+            task.wait(0.2)
+            if not Fling.active or Fling.token ~= token then break end
+            if b.Parent then pcall(function() b.AngularVelocity = Vector3.zero end) end
+            task.wait(0.1)
+        end
+    end)
+    Fling.connection = RunService.Heartbeat:Connect(function()
+        if not Fling.active or Fling.token ~= token then return end
+        -- Do not invoke role remotes from Heartbeat: just validate the cached target.
+        local target, tRoot = alivePlayerRoot(Fling.targetName)
+        if target == nil or tRoot == nil then
+            task.defer(function() if Fling.token == token then stopFling("убийца мёртв или вышел") end end)
+            return
+        end
+        if (tRoot.Position - Fling.targetStartPos).Magnitude > CONFIG.FlingStopDistance then
+            task.defer(function() if Fling.token == token then stopFling("убийца отлетел") end end)
+            return
+        end
+        local myChar = ownCharacter()
+        local myRoot = getRoot(myChar)
+        if not myChar or not myRoot or myChar ~= Fling.character then
+            task.defer(function() if Fling.token == token then stopFling("персонаж изменился") end end)
+            return
+        end
+        -- Homing: держим корень на убийце, пока IY-флинг раскручивает модель.
+        pcall(function()
+            myRoot.CFrame = CFrame.new(tRoot.Position) * CFrame.Angles(0, os.clock() * 35, 0)
+        end)
+    end)
+    log("Fling запущен на %s (IY BodyAngularVelocity)", tostring(targetName))
+    return true
+end
+stopFling = function(reason)
+    if Fling.active or #Fling.saved > 0 or Fling.angular or Fling.connection then
+        restoreFling(reason or "toggle")
+    end
+end
+local function flingLoop()
+    local lastTry = 0
+    while active do
+        task.wait(0.25)
+        if State.fling then
+            local eligible = State.inRound and (not CONFIG.FlingOnlyWhenDead or not State.alive)
+            if eligible then
+                local target, tRoot = aliveMurderer()
+                if target and tRoot then
+                    local char = ownCharacter()
+                    local root = getRoot(char)
+                    if root then
+                        if Fling.active then
+                            if Fling.targetName ~= target.Name then stopFling("retarget") end
+                        end
+                        local now = os.clock()
+                        if not Fling.active and root and now - lastTry >= CONFIG.FlingRetryCooldown then
+                            lastTry = now
+                            if not beginFling(target.Name, tRoot) then lastTry = now - CONFIG.FlingRetryCooldown + 1 end
+                        end
                     end
+                elseif Fling.active then
+                    stopFling("нет цели")
+                end
+            elseif Fling.active then
+                stopFling("условие раунда")
+            end
+        elseif Fling.active then
+            stopFling("toggle")
+        end
+    end
+end
+-- =====================================================================
+-- ANTI-FLING / ANTI-FOLLOW / FARM LOOP
+-- =====================================================================
+local antiflingConn = nil
+local function applyAntifling()
+    if not antiflingConn then return end
+    if Fling.active then return end -- иначе нельзя коснуться убийцы
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            for _, part in ipairs(player.Character:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    pcall(function() part.CanCollide = false end)
                 end
             end
         end
     end
-end)
-
--- =====================================================================
--- FLING (Touch Fling) + телепорт к мёрдеру каждый кадр
--- =====================================================================
-local touchFlingRunning = false
-local touchFlingThread = nil
-
-function flingstart(MurderNick)
-    local TargetPlayer = Players:FindFirstChild(MurderNick)
-    if not TargetPlayer or not TargetPlayer.Character then return end
-
-    local targetHum = TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
-    if not targetHum or targetHum.Health <= 0 then
-        warn("[FLING] Мёрдер мёртв — отмена")
-        return
-    end
-
-    local trp = TargetPlayer.Character:FindFirstChild("HumanoidRootPart")
-    if not trp then return end
-
-    local startTargetPos = trp.Position
-
-    antiflingDisabledForFling = true
-    touchFlingRunning = true
-
-    local movel = 0.1
-    local lp = Players.LocalPlayer
-
-    local function loop()
-        while touchFlingRunning do
-            RunService.Heartbeat:Wait()
-
-            local th = TargetPlayer.Character and TargetPlayer.Character:FindFirstChildOfClass("Humanoid")
-            if not th or th.Health <= 0 then
-                warn("[FLING] Мёрдер умер — стоп")
-                touchFlingRunning = false
-                break
-            end
-            local tr = th.RootPart
-            if not tr then
-                touchFlingRunning = false
-                break
-            end
-            if (tr.Position - startTargetPos).Magnitude > 1000 then
-                warn("[FLING] Мёрдер отлетел > 1000 — стоп")
-                touchFlingRunning = false
-                break
-            end
-            if GetMurderer() == nil then
-                warn("[FLING] GetMurderer() == nil — стоп")
-                touchFlingRunning = false
-                break
-            end
-
-            local c = lp.Character
-            local hrp = c and c:FindFirstChild("HumanoidRootPart")
-            if hrp then
-                hrp.CFrame = CFrame.new(tr.Position)
-
-                local vel = hrp.Velocity
-                hrp.Velocity = vel * 10000 + Vector3.new(0, 10000, 0)
-                RunService.RenderStepped:Wait()
-                hrp.Velocity = vel
-                RunService.Stepped:Wait()
-                hrp.Velocity = vel + Vector3.new(0, movel, 0)
-                movel = -movel
-            end
-        end
-        antiflingDisabledForFling = false
-    end
-
-    touchFlingThread = coroutine.create(loop)
-    coroutine.resume(touchFlingThread)
 end
-
-function fllingmurder()
-    local murderer = GetMurderer() or cachedMurderer
-    if murderer then
-        local mp = Players:FindFirstChild(murderer)
-        if mp and mp.Character then
-            local hum = mp.Character:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health > 0 then
-                flingstart(murderer)
-            else
-                warn("[FLING] Мёрдер " .. murderer .. " мёртв — пропуск")
-            end
+local function setAntifling(enabled)
+    State.antifling = enabled
+    if enabled then
+        if not antiflingConn then
+            antiflingConn = RunService.Stepped:Connect(applyAntifling)
         end
     else
-        warn("[FLING] Мёрдер не найден (GetMurderer nil, кэш пуст)")
+        if antiflingConn then
+            pcall(function() antiflingConn:Disconnect() end)
+            antiflingConn = nil
+        end
     end
-    return tick()
 end
-
-task.spawn(function()
-    local lastFlingTime = 0
-    while true do
-        task.wait(0.5)
-        if needflingmur == true and stats.ingame == false and tick() - lastFlingTime > 10 then
-            local murderer = GetMurderer() or cachedMurderer
-            local alive = false
-            if murderer then
-                local mp = Players:FindFirstChild(murderer)
-                if mp and mp.Character then
-                    local hum = mp.Character:FindFirstChildOfClass("Humanoid")
-                    if hum and hum.Health > 0 then
-                        alive = true
-                    end
+local Watch = { nearSince = {}, lastFlag = 0 }
+local function watchFarmFollowers()
+    if not (State.farm and State.avoidhacks and State.alive and State.inRound) then
+        if next(Watch.nearSince) ~= nil then Watch.nearSince = {} end
+        return
+    end
+    local myRoot = getRoot(ownCharacter())
+    if not myRoot then return end
+    local now = os.clock()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local r = getRoot(p.Character)
+            if r and (r.Position - myRoot.Position).Magnitude < 10 then
+                local since = Watch.nearSince[p]
+                if not since then
+                    Watch.nearSince[p] = now
+                elseif now - since >= 3 and now - Watch.lastFlag > 8 then
+                    Watch.lastFlag = now
+                    State.pickFarthestOnce = true
+                    log("Avoid Hacks: %s рядом дольше 3 с — уходим к дальней монете", p.Name)
                 end
-            end
-            if alive then
-                warn("[FLING] Ты мёртв, мёрдер жив — запускаю Touch Fling")
-                lastFlingTime = fllingmurder()
             else
-                warn("[FLING] Ты мёртв, но мёрдер мёртв/вышел — пропуск")
-                lastFlingTime = tick()
+                Watch.nearSince[p] = nil
             end
         end
+    end
+end
+local function farmRoundTick()
+    if not (active and State.farm) then return end
+    if not (State.inRound and State.alive and State.canFarm) then
+        if State.farm and State.alive and not State.canFarm then
+            -- round finished, kill self if feature enabled (old Kill semantics)
+            if State.kill then
+                local hum = getHumanoid(ownCharacter())
+                if hum then pcall(function() hum.Health = 0 end) end
+            end
+        end
+        task.wait(0.15)
+        return
+    end
+    local char = ownCharacter()
+    local root = getRoot(char)
+    if not root then
+        task.wait(0.1)
+        return
+    end
+    local map = State.map or refreshMap()
+    if not map then
+        task.wait(0.15)
+        return
+    end
+    farmNoClip(true)
+    local hud = State.coinFrame or findCoinFrame()
+    if hud and roundCoinsDone() then
+        State.canFarm = false
+        farmNoClip(false)
+        return
+    end
+    local mode = State.pickFarthestOnce and "farthest" or "nearest"
+    State.pickFarthestOnce = false
+    local coin = findCoin(mode, root)
+    if not coin then
+        task.wait(0.15)
+        return
+    end
+    local tween, duration = flyTo(coin.Position, CONFIG.TweenSpeed)
+    if tween then
+        local start = os.clock()
+        while os.clock() - start < (duration or 0) + 0.05 do
+            if not active or not State.farm or not State.alive or not State.canFarm then break end
+            if not canFlyToCoin(coin) then break end
+            -- If another player is following us, go to the far coin next.
+            if State.pickFarthestOnce then break end
+            task.wait(0.03)
+        end
+        pcall(function() tween:Cancel(); tween:Destroy() end)
+    else
+        task.wait(0.05)
+    end
+end
+local function farmLoop()
+    while active do
+        if State.farm then
+            local ok, err = pcall(farmRoundTick)
+            if not ok then warnOnly("Farm: %s", tostring(err)) end
+        end
+        task.wait(0.03)
+    end
+end
+local function hudLoop()
+    while active do
+        pcall(function()
+            local n = hudCoins()
+            if n then observeCoins(n) end
+        end)
+        task.wait(0.2)
+    end
+end
+-- =====================================================================
+-- ANTI-AFK
+-- =====================================================================
+LocalPlayer.Idled:Connect(function()
+    if active then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
     end
 end)
-
 -- =====================================================================
--- FLY / COINS
+-- SERVER DISCOVERY / HOP
 -- =====================================================================
-function flyTo(target, speed)
-    local suc, needret1, needret2 = pcall(function()
-        local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-        local root = character:WaitForChild("HumanoidRootPart")
-        local distance = (target.Position - root.Position).Magnitude
-        local tweenInfo = TweenInfo.new(distance / speed, Enum.EasingStyle.Linear)
-        local tween = TweenService:Create(root, tweenInfo, {CFrame = CFrame.new(target.Position.X, target.Position.Y, target.Position.Z)})
-        tween:Play()
-        return distance / speed, tween
-    end)
-    if suc == true then return needret1, needret2 end
+local API_HEADERS = {
+    ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    ["Accept"] = "application/json",
+    ["Referer"] = "https://www.roblox.com/",
+}
+local ENDPOINTS = {
+    function(placeId, cursor)
+        return string.format("https://games.roblox.com/v1/public-server-browser-service/games/%d/servers/0?limit=100&sortOrder=Asc", placeId)
+            .. (cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or "")
+    end,
+    function(placeId, cursor)
+        return string.format("https://games.roblox.com/v2/games/%d/servers/0?limit=100&sortOrder=Asc", placeId)
+            .. (cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or "")
+    end,
+    function(placeId, cursor)
+        return string.format("https://games.roblox.com/v1/games/%d/servers/Public?limit=100&sortOrder=Asc&excludeFullGames=false", placeId)
+            .. (cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or "")
+    end,
+}
+local HOP = {
+    candidates = {},
+    raw = {},
+    recent = {},
+    poolAt = 0,
+    lastAttempt = -math.huge,
+    lastPayloadAt = 0,
+    busy = false,
+    watchdog = 0,
+    expectedJob = nil,
+    attempts = 0,
+    cooldownUntil = 0,
+    nextAutoTryAt = 0,
+    endpointIdx = 1,
+    requestTimes = {},
+    status = "ожидание",
+    lastError = nil,
+    lastJobId = nil,
+    lastManual = false,
+    gen = 0,
+    lastStats = { fetched = 0, filtered = 0, playing = nil, ping = nil },
+}
+local function setHopStatus(text, isError)
+    HOP.status = text
+    if isError then HOP.lastError = text end
+    log("ServerHop: %s", text)
 end
-
-function getcoinbag()
-    local suc, needret1 = pcall(function()
-        while ingame == false do task.wait(0.1) end
-        for _, bag in pairs(LocalPlayer.PlayerGui.MainGUI.Game.CoinBags.Container:GetChildren()) do
-            if bag:IsA("Frame") and bag.Visible == true then
-                coinformat = bag
-                return true
+local function retryDelayFrom(headers, fallback)
+    local h = headerValue(headers, "Retry-After")
+    local r = headerValue(headers, "X-RateLimit-Reset")
+    local a = tonumber(h) or 0
+    local b = tonumber(r) or 0
+    return math.clamp(math.max(a, b + 0.5, fallback or 5), 1, 40)
+end
+local function serverHopAvailable()
+    return game.PlaceId == CONFIG.ExpectedPlaceId
+end
+local function isUsableServer(s)
+    if type(s) ~= "table" then return false end
+    local id = s.id
+    if type(id) ~= "string" or #id < 10 then return false end
+    local playing, maxPlayers = tonumber(s.playing), tonumber(s.maxPlayers)
+    if not playing or not maxPlayers or maxPlayers <= 0 then return false end
+    if playing >= maxPlayers then return false end
+    if playing <= 0 then return false end
+    if id == game.JobId then return false end
+    return true
+end
+local function filterAndSortServers(raw)
+    local seen, all = {}, {}
+    local now = os.clock()
+    for _, s in ipairs(raw) do
+        if isUsableServer(s) then
+            if not seen[s.id] then
+                seen[s.id] = true
+                all[#all + 1] = s
             end
         end
-    end)
-    if suc == true then return needret1 end
-end
-
-function canfly(coin)
-    return coin:FindFirstChild("TouchInterest") ~= nil
-end
-
-function findcoin(maxormin)
-    local suc, needret1 = pcall(function()
-        local char = LocalPlayer.Character
-        if not char then return nil end
-        local root = char:FindFirstChild("HumanoidRootPart")
-        if not root then return nil end
-        local min = math.huge
-        if maxormin == "max" then min = 0 end
-        local finalcoin = nil
-        for _, coin in pairs(map.CoinContainer:GetChildren()) do
-            if canfly(coin) then
-                local dist = (root.Position - coin.Position).Magnitude
-                if maxormin == "max" then
-                    if dist > min then min = dist; finalcoin = coin end
-                else
-                    if dist < min then min = dist; finalcoin = coin end
+    end
+    local function byCount(countSet)
+        local out = {}
+        for _, s in ipairs(all) do
+            local playing = tonumber(s.playing)
+            if countSet[playing] then
+                local recent = HOP.recent[s.id]
+                if not recent or now - recent > CONFIG.RecentServerTtl then
+                    out[#out + 1] = s
                 end
             end
         end
-        return finalcoin
+        return out
+    end
+    local primarySet = { [CONFIG.TargetPlayers] = true }
+    local matches = byCount(primarySet)
+    if #matches == 0 then
+        local fallbackSet = {}
+        for _, c in ipairs(CONFIG.FallbackPlayerCounts) do fallbackSet[tonumber(c)] = true end
+        matches = byCount(fallbackSet)
+    end
+    table.sort(matches, function(a, b)
+        local ap, bp = tonumber(a.ping) or 9999, tonumber(b.ping) or 9999
+        -- API ping is noisy; prefer <= SoftMaxPing but never reject everything because of it.
+        local ac = ap <= CONFIG.SoftMaxPing and 0 or 1
+        local bc = bp <= CONFIG.SoftMaxPing and 0 or 1
+        if ac ~= bc then return ac < bc end
+        if math.abs(ap - bp) > 25 then return ap < bp end
+        return tostring(a.id) < tostring(b.id)
     end)
-    return needret1
+    HOP.lastStats.fetched = #raw
+    HOP.lastStats.filtered = #matches
+    HOP.lastStats.playing = matches[1] and tonumber(matches[1].playing) or nil
+    return matches
 end
-
-function findmap()
-    local suc, needret1 = pcall(function()
-        for _, map1 in pairs(Workspace:GetChildren()) do
-            if map1:FindFirstChild("CoinContainer") then
-                map = map1
-                return true
+local function fetchServerPage(cursor)
+    local now = os.clock()
+    if now < HOP.cooldownUntil then
+        return nil, nil, string.format("лимит API, повтор через %.0f с", HOP.cooldownUntil - now)
+    end
+    -- local sliding budget: never exceed 3 requests per 61 seconds
+    local kept = {}
+    for _, t in ipairs(HOP.requestTimes) do
+        if now - t < 61 then kept[#kept + 1] = t end
+    end
+    HOP.requestTimes = kept
+    if #kept >= 3 then
+        local wait = 61 - (now - kept[1])
+        HOP.cooldownUntil = now + wait
+        return nil, nil, string.format("локальный лимит 3/61с, ждём %.0f с", wait)
+    end
+    if #kept > 0 and now - kept[#kept] < 1.5 then
+        task.wait(1.5 - (now - kept[#kept]))
+        now = os.clock()
+    end
+    local lastErr = "нет доступного endpoint"
+    local tried = 0
+    for offset = 0, #ENDPOINTS - 1 do
+        if tried >= 2 then break end
+        local idx = ((HOP.endpointIdx - 1 + offset) % #ENDPOINTS) + 1
+        local url = ENDPOINTS[idx](CONFIG.ExpectedPlaceId, cursor)
+        HOP.requestTimes[#HOP.requestTimes + 1] = os.clock()
+        tried = tried + 1
+        local status, body, hdrs = httpRequest("GET", url, nil, API_HEADERS)
+        if status == 200 then
+            local data = decodeJson(body)
+            if type(data) == "table" and type(data.data) == "table" and #data.data > 0 then
+                HOP.endpointIdx = idx
+                HOP.poolAt = os.clock()
+                return data.data, data.nextPageCursor, nil
             end
-        end
-        map = nil
-        return false
-    end)
-    if suc == true then return needret1 end
-end
-findmap()
-
--- =====================================================================
--- INGAME / HACKERS
--- =====================================================================
-local function InGame()
-    pcall(function()
-        local data = ReplicatedStorage.Remotes.Gameplay.GetCurrentPlayerData:InvokeServer()
-        if next(data) == nil then
-            ingame = nil
-            stats.ingame = nil
+            lastErr = "пустой/некорректный ответ API"
+        elseif status == 429 or (status == 400 and #body == 0) then
+            local wait = retryDelayFrom(hdrs, 5)
+            HOP.cooldownUntil = os.clock() + wait
+            HOP.endpointIdx = (idx % #ENDPOINTS) + 1
+            return nil, nil, string.format("HTTP %d, rate limit, retry через %.0f с", status, wait)
+        elseif status == 400 then
+            lastErr = "HTTP 400: " .. string.sub(body, 1, 80)
         else
-            local myData = data[LocalPlayer.Name]
-            if myData and myData.Dead ~= nil then
-                ingame = (myData.Dead == false)
-                stats.ingame = ingame
-            else
-                ingame = nil
-                stats.ingame = nil
-            end
+            lastErr = "HTTP " .. tostring(status)
         end
-    end)
-end
-
-local hack = {}
-local function haveorno(player)
-    for _, playerhack in ipairs(hack) do
-        if playerhack == player.Name then return true end
+        if (status == 403 or status == 429) then break end
+        task.wait(0.25)
     end
-    return false
+    HOP.poolAt = os.clock()
+    return nil, nil, lastErr
 end
-
-local function gethackers()
-    local suc, needret1, needret2 = pcall(function()
-        if ingame == true and vkl == true then
-            for _, player in pairs(Players:GetChildren()) do
-                if player.Name ~= LocalPlayer.Name then
-                    local have = haveorno(player)
-                    if have == false then
-                        if player.Character and player.Character.HumanoidRootPart and LocalPlayer.Character and LocalPlayer.Character.HumanoidRootPart then
-                            local posplayerstart = (player.Character.HumanoidRootPart.Position - LocalPlayer.Character.HumanoidRootPart.Position).Magnitude
-                            if posplayerstart < 10 then
-                                task.wait(3)
-                                if player.Character and player.Character.HumanoidRootPart and LocalPlayer.Character and LocalPlayer.Character.HumanoidRootPart then
-                                    local posplayerfinish = (player.Character.HumanoidRootPart.Position - LocalPlayer.Character.HumanoidRootPart.Position).Magnitude
-                                    if posplayerfinish < 10 then
-                                        table.insert(hack, player.Name)
-                                        if hackhereon then hackhere = true end
-                                        return true, player.Name
-                                    end
-                                end
-                            end
-                        end
-                    else
-                        if player.Character and player.Character.HumanoidRootPart and LocalPlayer.Character and LocalPlayer.Character.HumanoidRootPart then
-                            if (player.Character.HumanoidRootPart.Position - LocalPlayer.Character.HumanoidRootPart.Position).Magnitude < 5 then
-                                if hackhereon then hackhere = true end
-                                return true, player.Name
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end)
-    if suc == true then return needret1, needret2 end
-end
-
-task.spawn(function()
-    while true do
-        local need, player = gethackers()
-        task.wait(3)
-    end
-end)
-
--- =====================================================================
--- FARM LOOP
--- =====================================================================
-local function checkcoin(Tween, coin)
-    local can = canfly(coin)
-    if can == false then
-        Tween:Cancel()
-        Tween:Destroy()
+local function refreshServers(force)
+    local now = os.clock()
+    if not serverHopAvailable() then
+        setHopStatus("скрипт не в MM2 (PlaceId " .. tostring(game.PlaceId) .. ")", true)
         return false
     end
-    if hackhere == true then
-        Tween:Cancel()
-        Tween:Destroy()
-        local coin1 = findcoin("max")
-        if coin1 then
-            time, tween = flyTo(coin1, 20)
-        end
-        task.wait(time)
-        hackhere = false
+    local stale = now - HOP.poolAt > CONFIG.PoolTtl
+    local recentUsable = 0
+    for _, s in ipairs(HOP.candidates) do
+        local r = HOP.recent[s.id]
+        if not r or now - r > CONFIG.RecentServerTtl then recentUsable = recentUsable + 1 end
     end
-    local coin2 = findcoin("min")
-    if coin2 then
-        if coin2.Position ~= coin.Position then
-            Tween:Cancel()
-            Tween:Destroy()
+    if HOP.candidates[1] and not force and not stale and recentUsable > 0 then return true end
+    if now < HOP.cooldownUntil then return #HOP.candidates > 0 end
+    local raw, cursor, pages = {}, nil, 0
+    while pages < 2 do
+        local data, nextCursor, err = fetchServerPage(cursor)
+        if not data then
+            if pages > 0 then break end -- keep a successfully fetched first page
+            -- keep the previous cache, but don't hammer the API
+            if err then HOP.lastError = tostring(err) end
+            if #HOP.candidates > 0 then return true end
+            setHopStatus(tostring(err or "API недоступен"), true)
             return false
         end
+        pages = pages + 1
+        for _, s in ipairs(data) do raw[#raw + 1] = s end
+        cursor = nextCursor
+        if not cursor or #raw >= 80 then break end
+    end
+    HOP.raw = raw
+    HOP.candidates = filterAndSortServers(raw)
+    HOP.poolAt = os.clock()
+    if #HOP.candidates == 0 then
+        setHopStatus(string.format("получено %d, подходящих серверов нет", #raw), true)
+        return false
+    end
+    return true
+end
+local function pickServer()
+    if #HOP.candidates == 0 then return nil end
+    -- Randomize among the best TopN so several bots don't all pick the same instance.
+    local limit = math.min(#HOP.candidates, CONFIG.TopN)
+    local idx = math.random(1, limit)
+    return table.remove(HOP.candidates, idx)
+end
+local function noteTeleportFailed(reason)
+    if HOP.busy or HOP.expectedJob then
+        HOP.busy = false
+        HOP.expectedJob = nil
+        HOP.watchdog = 0
+        HOP.lastError = reason
+        HOP.nextAutoTryAt = os.clock() + 12
+        setHopStatus("телепорт не удался: " .. tostring(reason), true)
     end
 end
-
-local function CheckRoundFinal(haveorno)
-    local text = "40"
-    if haveorno == true then text = "50" end
-    if coinformat:FindFirstChild("CurrencyFrame") and coinformat.CurrencyFrame:FindFirstChild("Icon") and coinformat.CurrencyFrame.Icon:FindFirstChild("Coins") then
-        if coinformat.CurrencyFrame.Icon.Coins.Text == text and coinformat.Visible == true and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Humanoid") then
-            canfarm = false
-            pr = false
-            noclipfarm()
-            if needkill then
-                LocalPlayer.Character.Humanoid.Health = 0
+local function attemptTeleport(jobId, manual)
+    local now = os.clock()
+    if HOP.busy then return false end
+    HOP.busy = true
+    HOP.expectedJob = jobId
+    HOP.lastAttempt = now
+    HOP.lastJobId = jobId
+    HOP.attempts = HOP.attempts + 1
+    HOP.recent[jobId] = now
+    HOP.watchdog = now + CONFIG.HopWatchdog
+    HOP.lastManual = manual
+    local ok, err = pcall(function()
+        TeleportService:TeleportToPlaceInstance(CONFIG.ExpectedPlaceId, jobId, LocalPlayer)
+    end)
+    if not ok then
+        noteTeleportFailed(tostring(err))
+        return false
+    end
+    setHopStatus("телепорт на " .. tostring(jobId), false)
+    return true
+end
+local function requestHop(reason, manual)
+    if not serverHopAvailable() then
+        setHopStatus("неверный PlaceId", true)
+        return false
+    end
+    local now = os.clock()
+    if HOP.busy then return false end
+    if not manual and HOP.attempts >= CONFIG.HopRetries then return false end
+    if not manual and now < HOP.nextAutoTryAt then return false end
+    if manual and now - HOP.lastAttempt < 8 then
+        setHopStatus("слишком часто, подождите", true)
+        return false
+    end
+    if not manual and now - HOP.lastAttempt < CONFIG.HopMinInterval then return false end
+    HOP.busy = true
+    local generation = HOP.gen
+    task.spawn(function()
+        local ok, err = pcall(function()
+            if not refreshServers(false) then
+                HOP.busy = false
+                HOP.nextAutoTryAt = os.clock() + 15
+                return
             end
+            if not active or generation ~= HOP.gen then
+                HOP.busy = false
+                return
+            end
+            local chosen = pickServer()
+            if not chosen then
+                HOP.busy = false
+                setHopStatus("список серверов пуст", true)
+                return
+            end
+            HOP.busy = false
+            local now2 = os.clock()
+            -- repeat rate guard after HTTP wait
+            if not manual and now2 - HOP.lastAttempt < CONFIG.HopMinInterval then
+                return
+            end
+            if not active or generation ~= HOP.gen then
+                HOP.busy = false
+                return
+            end
+            -- store fresh score as diagnostics
+            HOP.lastStats.playing = tonumber(chosen.playing)
+            HOP.lastStats.ping = tonumber(chosen.ping)
+            attemptTeleport(chosen.id, manual)
+        end)
+        if not ok then
+            HOP.busy = false
+            setHopStatus("ошибка: " .. tostring(err), true)
         end
+    end)
+    return true
+end
+local function purgeRecent()
+    local now = os.clock()
+    for id, t in pairs(HOP.recent) do
+        if now - t > CONFIG.RecentServerTtl then HOP.recent[id] = nil end
     end
 end
-
-function OSNOV()
-    while vkl == true do
-        f = getcoinbag()
-        if f == true and pr == true then
-            if haveelite then CheckRoundFinal(true) else CheckRoundFinal(false) end
-        end
-
-        if ingame == true and canfarm == true then
-            task.wait()
-            pr = true
-            noclipfarm()
-            flagfling = true
-
-            findmap()
-            while map == nil do
-                findmap()
-                task.wait()
-            end
-            local coin = findcoin("min")
-            local time, tween = nil, nil
-            if coin then
-                time, tween = flyTo(coin, 20)
-                if time then
-                    local start = tick()
-                    while tick() - start < time do
-                        local needLeave = checkcoin(tween, coin)
-                        task.wait()
-                        if needLeave == false then break end
+local function autoHopLoop()
+    while active do
+        task.wait(5)
+        purgeRecent()
+        if State.autohop and serverHopAvailable() then
+            local now = os.clock()
+            if now - State.scriptStartedAt >= CONFIG.AutoHopGrace then
+                local total = #Players:GetPlayers()
+                local reason = nil
+                if total <= 1 and now - State.scriptStartedAt >= CONFIG.AutoHopGrace + 5 then
+                    reason = "один на сервере"
+                elseif total > CONFIG.AutoHopCrowded then
+                    reason = "слишком много игроков"
+                elseif CONFIG.AutoHopSlowFarm and State.farm and State.farmStartedAt
+                    and now - State.farmStartedAt >= CONFIG.AutoHopSlowAfter then
+                    local mins = (now - State.farmStartedAt) / 60
+                    local rate = State.totalCoins / math.max(mins, 0.01)
+                    if rate < CONFIG.MinFarmRate then
+                        reason = string.format("низкий фарм %.0f/мин", rate)
                     end
-                    tween:Destroy()
                 end
+                if reason then requestHop(reason, false) end
             end
-        else
-            task.wait()
+        end
+        if HOP.expectedJob and HOP.busy and HOP.watchdog > 0 and os.clock() > HOP.watchdog then
+            noteTeleportFailed("сервер не ответил за 14 с")
         end
     end
 end
-
-task.spawn(function()
-    while true do
-        task.wait()
-        pcall(InGame)
-    end
-end)
-
-task.spawn(function()
-    while true do
-        task.wait()
-        if ingame == false then
-            while ingame == false do task.wait(0.1) end
-            canfarm = true
+-- TeleportInitFailed is delivered to the client that initiated the teleport.
+pcall(function()
+    TeleportService.TeleportInitFailed:Connect(function(player, result, message)
+        if player ~= LocalPlayer or not HOP.expectedJob then return end
+        noteTeleportFailed(string.format("%s: %s", tostring(result), tostring(message)))
+        if State.autohop and HOP.attempts < CONFIG.HopRetries then
+            HOP.nextAutoTryAt = os.clock() + 10
         end
-    end
+    end)
 end)
-
-task.spawn(function()
-    while true do
-        task.wait(0.5)
-        getcoinbag()
-        if coinformat ~= nil then
-            if coinformat:FindFirstChild("CurrencyFrame")
-               and coinformat.CurrencyFrame:FindFirstChild("Icon")
-               and coinformat.CurrencyFrame.Icon:FindFirstChild("Coins") then
-                local coininround = tonumber(coinformat.CurrencyFrame.Icon.Coins.Text)
-                if coininround then
-                    coinsave(coininround)
-                end
+pcall(function()
+    GuiService.ErrorMessageChanged:Connect(function(message)
+        if not message or not HOP.busy or not HOP.expectedJob then return end
+        local low = string.lower(tostring(message))
+        if string.find(low, "full", 1, true) or string.find(low, "unavailable", 1, true)
+            or string.find(low, "try again", 1, true) or string.find(low, "join", 1, true)
+            or string.find(low, "teleport", 1, true) or string.find(low, "закрыт", 1, true) then
+            noteTeleportFailed(tostring(message))
+            if State.autohop and HOP.attempts < CONFIG.HopRetries then
+                HOP.nextAutoTryAt = os.clock() + 10
             end
         end
-    end
+    end)
 end)
-
 -- =====================================================================
--- COMMANDS
+-- SERVER CONTROL (register / poll / commands)
 -- =====================================================================
-handle_command = function(cmd)
-    if cmd == "farm_on" then
-        if not vkl then vkl = true; task.spawn(OSNOV) end
-    elseif cmd == "farm_off" then
-        vkl = false
-    elseif cmd == "fling_on" then
-        needflingmur = true
-    elseif cmd == "fling_off" then
-        needflingmur = false
-        touchFlingRunning = false
-    elseif cmd == "kill_on" then
-        needkill = true
-    elseif cmd == "kill_off" then
-        needkill = false
-    elseif cmd == "antifling_on" then
-        antiflingstart = true
-        antiflingstartrender()
-    elseif cmd == "antifling_off" then
-        antiflingstart = false
-    elseif cmd == "avoidhacks_on" then
-        hackhereon = true
-    elseif cmd == "avoidhacks_off" then
-        hackhereon = false
-    elseif cmd == "server_hop" then
-        warn("[HOP] Получена команда server_hop")
-        hopToGoodServer()
+local function currentStates()
+    return {
+        farm = State.farm,
+        fling = State.fling,
+        kill = State.kill,
+        antifling = State.antifling,
+        avoidhacks = State.avoidhacks,
+        autohop = State.autohop,
+    }
+end
+local function telemetry()
+    local now = os.clock()
+    local elapsed = math.max(now - State.scriptStartedAt, 0.01)
+    local minutes = elapsed / 60
+    return {
+        clientVersion = VERSION,
+        placeId = game.PlaceId,
+        jobId = game.JobId,
+        alive = State.alive,
+        inRound = State.inRound,
+        players = #Players:GetPlayers(),
+        coins = State.totalCoins,
+        coinsPerMin = math.floor(State.totalCoins / math.max(minutes, 0.01) + 0.5),
+        hop = string.sub(tostring(HOP.status or ""), 1, 140),
+    }
+end
+local setFeature -- forward declaration for handleCommand
+local function handleCommand(cmd)
+    if type(cmd) ~= "string" then return end
+    if cmd == "farm_on" then setFeature("farm", true)
+    elseif cmd == "farm_off" then setFeature("farm", false)
+    elseif cmd == "fling_on" then setFeature("fling", true)
+    elseif cmd == "fling_off" then setFeature("fling", false)
+    elseif cmd == "kill_on" then setFeature("kill", true)
+    elseif cmd == "kill_off" then setFeature("kill", false)
+    elseif cmd == "antifling_on" then setFeature("antifling", true)
+    elseif cmd == "antifling_off" then setFeature("antifling", false)
+    elseif cmd == "avoidhacks_on" then setFeature("avoidhacks", true)
+    elseif cmd == "avoidhacks_off" then setFeature("avoidhacks", false)
+    elseif cmd == "autohop_on" then setFeature("autohop", true)
+    elseif cmd == "autohop_off" then setFeature("autohop", false)
+    elseif cmd == "server_hop" then requestHop("команда с сервера", true)
+    else log("Неизвестная команда: %s", cmd) end
+end
+setFeature = function(key, value)
+    value = value == true
+    if key == "farm" then
+        if value == State.farm then return end
+        setFarm(value)
+        if not value then farmNoClip(false) end
+    elseif key == "fling" then
+        State.fling = value
+        if not value then stopFling("toggle") end
+    elseif key == "kill" then
+        State.kill = value
+    elseif key == "antifling" then
+        setAntifling(value)
+    elseif key == "avoidhacks" then
+        State.avoidhacks = value
+        if not value then State.pickFarthestOnce = false; Watch.nearSince = {} end
+    elseif key == "autohop" then
+        local was = State.autohop
+        State.autohop = value
+        if value and not was then
+            HOP.attempts = 0
+            HOP.nextAutoTryAt = 0
+        end
     end
 end
-
--- =====================================================================
--- REGISTER + POLL LOOP
--- =====================================================================
-register_client()
-
-task.spawn(function()
-    while true do
-        task.wait(1)
-        local res = http_post("/poll", {
-            userid = USER_ID,
-            states = current_states(),
-        })
+local function applyRemoteStates(states)
+    if type(states) ~= "table" then return end
+    for _, key in ipairs({ "farm", "fling", "kill", "antifling", "avoidhacks", "autohop" }) do
+        if type(states[key]) == "boolean" then setFeature(key, states[key]) end
+    end
+end
+local function processControlResponse(res)
+    if type(res) ~= "table" then return end
+    if type(res.commands) == "table" then
+        for _, cmd in ipairs(res.commands) do pcall(handleCommand, cmd) end
+    end
+    if type(res.states) == "table" then applyRemoteStates(res.states) end
+end
+local function registrationPayload(extra)
+    local payload = {
+        userid = LocalPlayer.UserId,
+        states = currentStates(),
+        meta = {
+            name = LocalPlayer.Name,
+            jobId = game.JobId,
+            placeId = game.PlaceId,
+            version = VERSION,
+            hop = string.sub(tostring(HOP.status or ""), 1, 140),
+            hopDetail = {
+                fetched = HOP.lastStats.fetched or 0,
+                filtered = HOP.lastStats.filtered or 0,
+                ping = HOP.lastStats.ping,
+                players = HOP.lastStats.playing,
+                lastError = HOP.lastError and string.sub(tostring(HOP.lastError), 1, 140) or nil,
+            },
+        },
+    }
+    if extra then for k, v in pairs(extra) do payload[k] = v end end
+    return payload
+end
+local function register()
+    local res = postLocal("/register", registrationPayload())
+    if res then
+        if httpWarned then log("Связь с control-сервером восстановлена") end
+        httpWarned = false
+        processControlResponse(res)
+    else
+        if not httpWarned then warnOnly("Control-сервер недоступен (%s) — повторяю", CONFIG.BaseUrl) end
+        httpWarned = true
+    end
+end
+local function pollLoop()
+    local delay = CONFIG.PollInterval
+    while active and pollRunning do
+        task.wait(delay)
+        local payload = registrationPayload({ diagnostics = true })
+        local res = postLocal("/poll", payload)
         if res then
-            if res.commands then
-                for _, cmd in ipairs(res.commands) do
-                    handle_command(cmd)
-                end
-            end
-            if res.states then
-                apply_states_from_server(res.states)
-            end
+            delay = CONFIG.PollInterval
+            httpFailures = 0
+            processControlResponse(res)
+        else
+            httpFailures = httpFailures + 1
+            delay = math.min(CONFIG.PollInterval * (2 ^ math.min(httpFailures - 1, 3)), 8)
         end
     end
+end
+-- =====================================================================
+-- START / STOP
+-- =====================================================================
+local function stopAll(reason)
+    if not active then return end
+    active = false
+    pollRunning = false
+    State.farm, State.fling, State.kill = false, false, false
+    State.antifling, State.avoidhacks, State.autohop = false, false, false
+    HOP.gen = HOP.gen + 1
+    HOP.busy = false
+    stopFling("script")
+    setAntifling(false)
+    farmNoClip(false)
+    if reason then log("Остановлен: %s", reason) end
+end
+_G.__MM2_WINTER_STOP = function() stopAll("reload") end
+if type(getgenv) == "function" then
+    getgenv().MM2Winter = {
+        version = VERSION,
+        config = CONFIG,
+        state = State,
+        hop = HOP,
+        diagnostics = { telemetry = function() local ok, r = pcall(telemetry); return ok and r or nil end },
+        stop = _G.__MM2_WINTER_STOP,
+        requestHop = requestHop,
+        fling = { start = beginFling, stop = stopFling },
+    }
+end
+math.randomseed(os.clock() * 1000000 % 2147483647)
+log("MM2 Winter Farm v%s запущен | place=%s | user=%s", VERSION, tostring(game.PlaceId), tostring(LocalPlayer.UserId))
+if game.PlaceId ~= CONFIG.ExpectedPlaceId then
+    warnOnly("PlaceId=%d, ожидался MM2 (%d) — фарм/хоп могут не работать", game.PlaceId, CONFIG.ExpectedPlaceId)
+end
+task.spawn(flingLoop)
+task.spawn(farmLoop)
+task.spawn(hudLoop)
+task.spawn(function()
+    local failures = 0
+    while active do
+        local ok, err = pcall(updateGameState)
+        if not ok then
+            failures = failures + 1
+            if failures == 1 then warnOnly("GetCurrentPlayerData: %s", tostring(err)) end
+        else
+            failures = 0
+        end
+        task.wait(CONFIG.DataPollInterval)
+    end
+end)
+task.spawn(function()
+    while active do
+        pcall(updateGamepass)
+        task.wait(60)
+    end
+end)
+task.spawn(function()
+    while active do
+        pcall(watchFarmFollowers)
+        task.wait(0.25)
+    end
+end)
+task.spawn(autoHopLoop)
+task.spawn(function()
+    register()
+    pollLoop()
 end)
